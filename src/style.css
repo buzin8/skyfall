@@ -2037,3 +2037,21 @@ body {
   text-align: center;
   white-space: nowrap;
 }
+
+/* ==================== LOW END DEVICE ZERO-BLUR COMPOSITOR BOOST ==================== */
+/* Disables Chromium's heavy per-frame backdrop-filter Gaussian blur over the 60 FPS WebGL canvas! */
+body.low-end-gfx *,
+body.low-end-gfx *::before,
+body.low-end-gfx *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+body.low-end-gfx .tdm-shell,
+body.low-end-gfx .menu-shell {
+  background: rgba(10, 15, 24, 0.96);
+}
+
+body.low-end-gfx .menu-backdrop {
+  background: rgba(5, 8, 14, 0.84);
+}

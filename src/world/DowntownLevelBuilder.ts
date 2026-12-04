@@ -7,9 +7,12 @@ import {
   DOWNTOWN_CITY_GLB,
   DOWNTOWN_CITY_LOW_GLB,
   DowntownCarGlbId,
+  configureGlbLoaderForTier,
+  convertStandardToFastLambert,
   fitGlbInstance,
   loadDowntownGlb,
   preloadDowntownGlbs,
+  scheduleGlbAttach,
   styleGlbCarForCyberpunkDowntown,
 } from './DowntownGlbAssets';
 import {
@@ -31,6 +34,9 @@ const HALF_L = CYBERPUNK_PLAY_HALF_Z; // 54m
  * - Radiant Synthwave Magenta-Crimson-Violet Sunset Sky Dome + Giant Setting Sun framing the Boulevard
  * - Live flashing Red/Blue Dodge Viper Police Patrol lightbars & glowing cyberpunk neon ads
  */
+const cityMatCacheFull = new WeakMap<THREE.Material, THREE.Material>();
+const cityMatCacheLow = new WeakMap<THREE.Material, THREE.Material>();
+
 export class DowntownLevelBuilder {
   private group = new THREE.Group();
   private glbRoot = new THREE.Group();
@@ -44,6 +50,7 @@ export class DowntownLevelBuilder {
   private carShadowMat: THREE.MeshBasicMaterial | null = null;
 
   private isLowEnd = false;
+  private disposed = false;
 
   private getCarContactShadowMat(): THREE.MeshBasicMaterial {
     if (this.carShadowMat) return this.carShadowMat;
@@ -76,6 +83,7 @@ export class DowntownLevelBuilder {
 
   public build(scene: THREE.Scene, isLowEnd = this.isLowEnd): BuiltLevel {
     this.isLowEnd = isLowEnd;
+    configureGlbLoaderForTier(isLowEnd);
     // 1. Vibrant Synthwave Magenta-Crimson-Violet Sunset Sky Dome + Giant Radiant Setting Sun framed down the Boulevard!
     const skyGeo = new THREE.SphereGeometry(420, 48, 32);
     const sunDirection = new THREE.Vector3(0.84, 0.36, -0.40).normalize();
@@ -226,19 +234,23 @@ export class DowntownLevelBuilder {
     addCityGlow(-22, 10, -34, 0xc858ff, 76, 44);
 
     // 3. Dark wet cyber-asphalt safety floor plane flush under Cyberpunk City (zero void cracks!)
-    const safetyFloor = new THREE.Mesh(
-      new THREE.PlaneGeometry(460, 460),
-      new THREE.MeshStandardMaterial({
-        color: 0x161926,
-        roughness: 0.42,
-        metalness: 0.25,
-        emissive: new THREE.Color(0x0c0e1c),
-        emissiveIntensity: 0.35,
-      })
-    );
+    const safetyFloorMat = this.isLowEnd
+      ? new THREE.MeshLambertMaterial({
+          color: 0x161926,
+          emissive: new THREE.Color(0x0c0e1c),
+          emissiveIntensity: 0.35,
+        })
+      : new THREE.MeshStandardMaterial({
+          color: 0x161926,
+          roughness: 0.42,
+          metalness: 0.25,
+          emissive: new THREE.Color(0x0c0e1c),
+          emissiveIntensity: 0.35,
+        });
+    const safetyFloor = new THREE.Mesh(new THREE.PlaneGeometry(460, 460), safetyFloorMat);
     safetyFloor.rotation.x = -Math.PI / 2;
     safetyFloor.position.y = -0.04;
-    safetyFloor.receiveShadow = true;
+    safetyFloor.receiveShadow = !this.isLowEnd;
     this.group.add(safetyFloor);
     this.raycastMeshes.push(safetyFloor);
 
@@ -314,11 +326,11 @@ export class DowntownLevelBuilder {
     this.group.add(this.highTierGlbRoot);
 
     // 8. Spawn abundant Roaming Walking NPCs + Standing-Pose Crowd NPCs across all of Cyberpunk City!
-    // Full mode: 42 active roamers + 26 standing crowd (68 total lively NPCs); Low-End: 16 walkers + 12 crowd (all 14 NPC types visible!)
+    // Full mode: 42 active roamers + 26 standing crowd (68 total lively NPCs); Low-End: 8 walkers + 6 crowd (all 14 unique NPC types, zero duplicate GPU overhead!)
     const npcNodes = this.buildPedestrianGraph();
     const allCrowdSpots = this.buildCrowdSpots();
-    const walkerCount = this.isLowEnd ? 16 : 42;
-    const crowdSpots = this.isLowEnd ? allCrowdSpots.slice(0, 12) : allCrowdSpots;
+    const walkerCount = this.isLowEnd ? 8 : 42;
+    const crowdSpots = this.isLowEnd ? allCrowdSpots.slice(0, 6) : allCrowdSpots;
     const npcSystem = new DowntownNpcSystem(npcNodes, walkerCount, this.colliders, crowdSpots, this.isLowEnd);
     this.group.add(npcSystem.group);
 
@@ -392,6 +404,10 @@ export class DowntownLevelBuilder {
       dustParticles: motePoints,
       mapBounds: { minX: -HALF_W, maxX: HALF_W, minZ: -HALF_L, maxZ: HALF_L },
       updateAtmosphere,
+      dispose: () => {
+        this.disposed = true;
+        npcSystem.dispose();
+      },
     };
   }
 
@@ -419,8 +435,9 @@ export class DowntownLevelBuilder {
     );
 
     const cityPath = this.isLowEnd ? DOWNTOWN_CITY_LOW_GLB : DOWNTOWN_CITY_GLB;
+    const matCache = this.isLowEnd ? cityMatCacheLow : cityMatCacheFull;
     void loadDowntownGlb(cityPath, 0).then((tpl) => {
-      if (!tpl) return;
+      if (!tpl || this.disposed) return;
       const city = tpl.scene.clone(true);
       city.scale.setScalar(CYBERPUNK_CITY_SCALE);
       city.position.set(CYBERPUNK_CITY_OFFSET.x, CYBERPUNK_CITY_OFFSET.y, CYBERPUNK_CITY_OFFSET.z);
@@ -435,11 +452,48 @@ export class DowntownLevelBuilder {
 
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         const upgraded = mats.map((orig) => {
-          const m = orig.clone() as THREE.MeshStandardMaterial;
-          if (!m.isMeshStandardMaterial) return m;
-          const mn = (m.name || '').toLowerCase();
-          const hasOrigEmissive = m.emissive.r + m.emissive.g + m.emissive.b > 0.05 || Boolean(m.emissiveMap);
+          const hit = matCache.get(orig);
+          if (hit) return hit;
 
+          const std = orig as THREE.MeshStandardMaterial;
+          if (!std.isMeshStandardMaterial) {
+            matCache.set(orig, orig);
+            return orig;
+          }
+          const mn = (std.name || '').toLowerCase();
+          const hasOrigEmissive = std.emissive.r + std.emissive.g + std.emissive.b > 0.05 || Boolean(std.emissiveMap);
+
+          if (this.isLowEnd) {
+            let lam: THREE.MeshLambertMaterial;
+            if ((nm.includes('advertising') || mn.includes('advertising')) && std.map) {
+              lam = convertStandardToFastLambert(std, {
+                emissiveMap: std.map,
+                emissiveHex: 0xffffff,
+                emissiveIntensity: 1.45,
+              });
+            } else if (mn.includes('white_neon') || nm.includes('white_neon')) {
+              lam = convertStandardToFastLambert(std, { emissiveIntensity: 1.85 });
+            } else if (hasOrigEmissive) {
+              lam = convertStandardToFastLambert(std, {
+                emissiveIntensity: Math.max(std.emissiveIntensity || 1.0, 1.25),
+              });
+            } else if (std.map) {
+              lam = convertStandardToFastLambert(std, {
+                emissiveMap: std.map,
+                emissiveHex: 0xffffff,
+                emissiveIntensity: 0.28,
+              });
+            } else {
+              lam = convertStandardToFastLambert(std, {
+                emissiveHex: 0x141828,
+                emissiveIntensity: 0.2,
+              });
+            }
+            matCache.set(orig, lam);
+            return lam;
+          }
+
+          const m = std.clone();
           if ((nm.includes('advertising') || mn.includes('advertising')) && m.map) {
             m.emissiveMap = m.map;
             m.emissive.setHex(0xffffff);
@@ -480,6 +534,7 @@ export class DowntownLevelBuilder {
             m.envMapIntensity = 1.35;
           }
           m.needsUpdate = true;
+          matCache.set(orig, m);
           return m;
         });
         mesh.material = Array.isArray(mesh.material) ? upgraded : upgraded[0];
@@ -555,64 +610,58 @@ export class DowntownLevelBuilder {
 
     const targetRoot = opts?.highTierOnly ? this.highTierGlbRoot : this.glbRoot;
     void loadDowntownGlb(`cars/${carId}.glb`, 0).then((tpl) => {
-      if (!tpl) return;
-      const car = fitGlbInstance(tpl, { uniformLength: lengthMeters, rotY });
-      car.userData.carId = carId;
-      // Seat tires millimeter-flush on road asphalt (zero hover gap even on low-end simplified roads!)
-      car.position.set(x, -0.012, z);
-      styleGlbCarForCyberpunkDowntown(car);
-      if (this.isLowEnd) {
-        car.traverse((o) => {
-          const m = o as THREE.Mesh;
-          if (m.isMesh) {
-            m.castShadow = false;
-            m.receiveShadow = false;
-          }
-        });
-      }
+      if (!tpl || this.disposed) return;
+      scheduleGlbAttach(() => {
+        if (this.disposed) return;
+        const car = fitGlbInstance(tpl, { uniformLength: lengthMeters, rotY });
+        car.userData.carId = carId;
+        // Seat tires millimeter-flush on road asphalt (zero hover gap even on low-end simplified roads!)
+        car.position.set(x, -0.012, z);
+        styleGlbCarForCyberpunkDowntown(car, this.isLowEnd);
 
-      // Grounded dark AO tire-contact shadow (keeps every car visibly planted even with shadowMap OFF in Low-End mode!)
-      const contactShadow = new THREE.Mesh(
-        new THREE.PlaneGeometry(2.55, lengthMeters * 1.12),
-        this.getCarContactShadowMat()
-      );
-      contactShadow.rotation.x = -Math.PI / 2;
-      contactShadow.position.y = 0.022;
-      car.add(contactShadow);
-
-      // Subtle outer neon underglow rim around the dark tire shadow (never blows out the shadow underneath the car!)
-      const underCol = opts?.isPatrol ? 0x1e88ff : carId.includes('lambo') ? 0xff2ec4 : 0x2ce8ff;
-      const underGlow = new THREE.Mesh(
-        new THREE.PlaneGeometry(2.45, lengthMeters * 1.02),
-        new THREE.MeshBasicMaterial({
-          color: underCol,
-          transparent: true,
-          opacity: this.isLowEnd ? 0.08 : 0.14,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        })
-      );
-      underGlow.rotation.x = -Math.PI / 2;
-      underGlow.position.y = 0.016;
-      car.add(underGlow);
-
-      // Live flashing Red/Blue Police Lightbar beacon mounted flush inside Dodge SRT Viper Patrol's real roof lightbar!
-      if (opts?.isPatrol) {
-        const barLeftMat = new THREE.MeshBasicMaterial({ color: 0xff2238, toneMapped: false });
-        const barRightMat = new THREE.MeshBasicMaterial({ color: 0x1e8cff, toneMapped: false });
-        const bL = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barLeftMat);
-        bL.position.set(-0.27, 1.305, -0.46);
-        const bR = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barRightMat);
-        bR.position.set(0.27, 1.305, -0.46);
-        car.add(bL, bR);
-        this.emergencyLights.push(
-          { mat: barLeftMat, phase: x * 0.15, colorA: 0xff2238, colorB: 0x1e8cff },
-          { mat: barRightMat, phase: x * 0.15 + Math.PI, colorA: 0xff2238, colorB: 0x1e8cff }
+        // Grounded dark AO tire-contact shadow (keeps every car visibly planted even with shadowMap OFF in Low-End mode!)
+        const contactShadow = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.55, lengthMeters * 1.12),
+          this.getCarContactShadowMat()
         );
-      }
+        contactShadow.rotation.x = -Math.PI / 2;
+        contactShadow.position.y = 0.022;
+        car.add(contactShadow);
 
-      // NOTE: Cars are already covered by buildColliderRaycastProxy() — never raycast 30k-125k car tris per frame!
-      targetRoot.add(car);
+        // Subtle outer neon underglow rim around the dark tire shadow (never blows out the shadow underneath the car!)
+        const underCol = opts?.isPatrol ? 0x1e88ff : carId.includes('lambo') ? 0xff2ec4 : 0x2ce8ff;
+        const underGlow = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.45, lengthMeters * 1.02),
+          new THREE.MeshBasicMaterial({
+            color: underCol,
+            transparent: true,
+            opacity: this.isLowEnd ? 0.08 : 0.14,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+          })
+        );
+        underGlow.rotation.x = -Math.PI / 2;
+        underGlow.position.y = 0.016;
+        car.add(underGlow);
+
+        // Live flashing Red/Blue Police Lightbar beacon mounted flush inside Dodge SRT Viper Patrol's real roof lightbar!
+        if (opts?.isPatrol) {
+          const barLeftMat = new THREE.MeshBasicMaterial({ color: 0xff2238, toneMapped: false });
+          const barRightMat = new THREE.MeshBasicMaterial({ color: 0x1e8cff, toneMapped: false });
+          const bL = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barLeftMat);
+          bL.position.set(-0.27, 1.305, -0.46);
+          const bR = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barRightMat);
+          bR.position.set(0.27, 1.305, -0.46);
+          car.add(bL, bR);
+          this.emergencyLights.push(
+            { mat: barLeftMat, phase: x * 0.15, colorA: 0xff2238, colorB: 0x1e8cff },
+            { mat: barRightMat, phase: x * 0.15 + Math.PI, colorA: 0xff2238, colorB: 0x1e8cff }
+          );
+        }
+
+        // NOTE: Cars are already covered by buildColliderRaycastProxy() — never raycast 30k-125k car tris per frame!
+        targetRoot.add(car);
+      });
     });
   }
 

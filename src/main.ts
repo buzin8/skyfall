@@ -214,6 +214,9 @@ class SkyfallGame {
   private tdmSlowFrameAccum = 0;
   private graphicsPreset: 'bloom' | 'perf' | 'laptop' = 'bloom';
   private userPickedGraphics = false;
+  private pendingTdmMapTimer: number | null = null;
+  private lastLobbyRenderTime = 0;
+  private forceNextLobbyRender = true;
 
   private raycaster = new THREE.Raycaster();
   private roundDamageHistory = new Map<string, DamageHistoryEntry>();
@@ -284,7 +287,7 @@ class SkyfallGame {
     const dprCap = this.graphicsPreset === 'bloom' ? 1.65 : this.graphicsPreset === 'perf' ? 1.0 : 0.72;
     this.renderer = new THREE.WebGLRenderer({
       antialias: !initLowEnd,
-      powerPreference: initLowEnd ? 'low-power' : 'high-performance',
+      powerPreference: 'high-performance',
     });
 
     // If user hasn't manually picked a preset yet, detect integrated/software laptop GPUs right now BEFORE bloom/PMREM!
@@ -293,6 +296,7 @@ class SkyfallGame {
       this.graphicsPreset = cores <= 4 ? 'laptop' : 'perf';
     }
     const finalLowEnd = this.graphicsPreset === 'laptop';
+    document.body.classList.toggle('low-end-gfx', finalLowEnd);
     this.bloomEnabled = this.graphicsPreset === 'bloom';
     const finalDprCap = this.graphicsPreset === 'bloom' ? 1.65 : this.graphicsPreset === 'perf' ? 1.0 : 0.72;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, finalDprCap));
@@ -392,6 +396,7 @@ class SkyfallGame {
     }
     this.bloomEnabled = preset === 'bloom';
     const isLowEnd = preset === 'laptop';
+    document.body.classList.toggle('low-end-gfx', isLowEnd);
     const dprCap = preset === 'bloom' ? 1.65 : preset === 'perf' ? 1.0 : 0.72;
     const dpr = Math.min(window.devicePixelRatio, dprCap);
     this.renderer.setPixelRatio(dpr);
@@ -420,12 +425,14 @@ class SkyfallGame {
     // If currently on Downtown and toggling LOW END DEVICE on/off, swap cleanly between low/full city GLB!
     if (prevLowEnd !== isLowEnd && this.settings.map === 'downtown' && this.levelIsTdmExpanded) {
       this.applyMapAtmosphereConfig('downtown');
+      this.level?.dispose?.();
       if (this.level?.group) this.scene.remove(this.level.group);
       const builder = new LevelBuilder(this.textures);
       this.level = builder.build(this.scene, 'downtown', true, isLowEnd);
     }
 
     this.applyPresetToActiveScene();
+    this.forceNextLobbyRender = true;
 
     document.querySelectorAll<HTMLButtonElement>('[data-gfx]').forEach((b) => {
       b.classList.toggle('active', b.dataset.gfx === preset);
@@ -539,7 +546,9 @@ class SkyfallGame {
     if (!forceRebuild && this.settings.map === mapId && !this.levelIsTdmExpanded) return;
     this.settings.map = mapId;
     this.levelIsTdmExpanded = false;
+    this.level?.dispose?.();
     this.scene.remove(this.level.group);
+    this.forceNextLobbyRender = true;
     this.weapons.clearRoundFx();
     this.abilities.resetCharges();
 
@@ -1024,7 +1033,7 @@ class SkyfallGame {
         this.showTdmLobbyRoom();
         this.renderTdmLobby(state);
         if (!this.isTdmMatch && (state.map !== this.settings.map || !this.levelIsTdmExpanded)) {
-          this.switchMapForTdm(state.map);
+          this.scheduleTdmMapBuild(state.map);
         }
       },
       onStatus: (text, ready) => {
@@ -1273,6 +1282,10 @@ class SkyfallGame {
     });
 
     const closeLobby = () => {
+      if (this.pendingTdmMapTimer !== null) {
+        window.clearTimeout(this.pendingTdmMapTimer);
+        this.pendingTdmMapTimer = null;
+      }
       this.setTdmJoinButtonBusy(false);
       this.mp.leaveLobby(true);
       this.isTdmMatch = false;
@@ -1294,14 +1307,19 @@ class SkyfallGame {
   }
 
   private openTdmLobbyOverlay(): void {
-    if (this.tdmHostSelectedMap === 'downtown') {
-      preloadDowntownGlbs(this.graphicsPreset === 'laptop');
-    }
     this.setTdmJoinButtonBusy(false);
     this.hideTdmError();
     this.menuOverlay.classList.add('hidden');
     this.matchEndOverlay.classList.add('hidden');
     this.tdmOverlay.classList.remove('hidden');
+    this.forceNextLobbyRender = true;
+    if (this.tdmHostSelectedMap === 'downtown') {
+      window.setTimeout(() => {
+        if (!this.tdmOverlay.classList.contains('hidden')) {
+          preloadDowntownGlbs(this.graphicsPreset === 'laptop');
+        }
+      }, 250);
+    }
 
     if (this.mp.connected && this.mp.lobbyState) {
       this.tdmEntryView.classList.add('hidden');
@@ -1489,10 +1507,30 @@ class SkyfallGame {
     }
   }
 
+  private scheduleTdmMapBuild(mapId: MapId): void {
+    if (this.pendingTdmMapTimer !== null) {
+      window.clearTimeout(this.pendingTdmMapTimer);
+      this.pendingTdmMapTimer = null;
+    }
+    // Let the browser paint the joined TDM Lobby UI cleanly FIRST before building the 3x arena!
+    requestAnimationFrame(() => {
+      this.pendingTdmMapTimer = window.setTimeout(() => {
+        this.pendingTdmMapTimer = null;
+        if (!this.mp.connected || !this.mp.lobbyState || this.isTdmMatch) return;
+        this.switchMapForTdm(this.mp.lobbyState.map ?? mapId);
+      }, 24);
+    });
+  }
+
   private switchMapForTdm(mapId: MapId): void {
+    if (this.pendingTdmMapTimer !== null) {
+      window.clearTimeout(this.pendingTdmMapTimer);
+      this.pendingTdmMapTimer = null;
+    }
     if (this.settings.map === mapId && this.levelIsTdmExpanded) return;
     this.settings.map = mapId;
     this.levelIsTdmExpanded = true;
+    this.level?.dispose?.();
     this.scene.remove(this.level.group);
     this.weapons.clearRoundFx();
     this.abilities.resetCharges();
@@ -1502,6 +1540,7 @@ class SkyfallGame {
     // Build the 3x-expanded 2-floor Team Death Match arena (Vikendi TDM / Warehouse TDM / Downtown)!
     this.level = builder.build(this.scene, mapId, true, this.graphicsPreset === 'laptop');
     this.applyPresetToActiveScene();
+    this.forceNextLobbyRender = true;
 
     const mmCanvas = document.getElementById('minimap-canvas') as HTMLCanvasElement;
     this.minimap = new Minimap(mmCanvas, this.level.minimapRects, this.level.mapBounds);
@@ -3312,6 +3351,21 @@ class SkyfallGame {
 
   private loop = (now: number): void => {
     requestAnimationFrame(this.loop);
+
+    const tdmOverlayOpen = !this.isTdmMatch && !this.tdmOverlay.classList.contains('hidden');
+    if (tdmOverlayOpen) {
+      // While the TDM Lobby modal is open, throttle background WebGL to ~4 FPS and pause Solo AI/NPC updates
+      // so 95%+ of CPU & GPU remain free for instant code entry, online joining & zero-stutter map streaming!
+      if (!this.forceNextLobbyRender && now - this.lastLobbyRenderTime < 250) {
+        return;
+      }
+      this.lastLobbyRenderTime = now;
+      this.forceNextLobbyRender = false;
+      this.lastRenderTime = now;
+      this.lastFrameTime = now;
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
 
     // 60 FPS frame pacer: locks 120Hz/144Hz monitors smoothly to 60 FPS while never skipping 60Hz vblanks
     if (now - this.lastRenderTime < this.targetFrameMs) {

@@ -1920,23 +1920,25 @@ export class TdmLevelBuilder {
       const windX = 0.55 + Math.sin(elapsed * 0.42) * 0.45;
       const windZ = 0.24 + Math.cos(elapsed * 0.35) * 0.25;
 
-      for (let i = 0; i < nearCount; i++) {
-        const o = i * 3;
-        let x = nearPositions[o] + (windX + nearDriftX[i]) * dt;
-        let y = nearPositions[o + 1] - dt * nearSpeeds[i];
-        let z = nearPositions[o + 2] + (windZ + nearDriftZ[i]) * dt;
-        if (y < 0.05) {
-          y = 16.5;
+      if (nearSnowPoints.visible) {
+        for (let i = 0; i < nearCount; i++) {
+          const o = i * 3;
+          let x = nearPositions[o] + (windX + nearDriftX[i]) * dt;
+          let y = nearPositions[o + 1] - dt * nearSpeeds[i];
+          let z = nearPositions[o + 2] + (windZ + nearDriftZ[i]) * dt;
+          if (y < 0.05) {
+            y = 16.5;
+          }
+          if (x > 31) x -= 62;
+          else if (x < -31) x += 62;
+          if (z > 32) z -= 64;
+          else if (z < -32) z += 64;
+          nearPositions[o] = x;
+          nearPositions[o + 1] = y;
+          nearPositions[o + 2] = z;
         }
-        if (x > 31) x -= 62;
-        else if (x < -31) x += 62;
-        if (z > 32) z -= 64;
-        else if (z < -32) z += 64;
-        nearPositions[o] = x;
-        nearPositions[o + 1] = y;
-        nearPositions[o + 2] = z;
+        nearPosAttr.needsUpdate = true;
       }
-      nearPosAttr.needsUpdate = true;
 
       if (farSnowPoints.visible) {
         const fwX = windX * 1.25;
@@ -2927,6 +2929,7 @@ export class TdmLevelBuilder {
       dustGeo,
       new THREE.PointsMaterial({ color: 0xffc688, size: 0.11, transparent: true, opacity: 0.5 })
     );
+    dustPoints.userData.lowEndOptional = true;
     this.group.add(dustPoints);
 
     // Collapse ~450 static meshes into ~35 batched WebGL draw calls (100% identical visuals!)
@@ -2934,14 +2937,16 @@ export class TdmLevelBuilder {
     scene.add(this.group);
 
     const updateAtmosphere = (dt: number, elapsed: number) => {
-      const dy = dt * 0.34;
-      for (let i = 0; i < dustCount; i++) {
-        const yIdx = i * 3 + 1;
-        let y = dustPos[yIdx] + dy;
-        if (y > 10.2) y = 0.4;
-        dustPos[yIdx] = y;
+      if (dustPoints.visible) {
+        const dy = dt * 0.34;
+        for (let i = 0; i < dustCount; i++) {
+          const yIdx = i * 3 + 1;
+          let y = dustPos[yIdx] + dy;
+          if (y > 10.2) y = 0.4;
+          dustPos[yIdx] = y;
+        }
+        dustAttr.needsUpdate = true;
       }
-      dustAttr.needsUpdate = true;
 
       // Animate dancing fire barrel flames & flickering firelights!
       for (const f of this.flameMeshes) {

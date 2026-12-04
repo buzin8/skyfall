@@ -6,8 +6,10 @@ import {
   DOWNTOWN_WALKER_NPCS,
   DowntownNpcGlbId,
   LoadedGlbTemplate,
+  convertStandardToFastLambert,
   fitGlbInstance,
   loadDowntownGlb,
+  scheduleGlbAttach,
 } from './DowntownGlbAssets';
 import { CYBERPUNK_PLAY_HALF_X, CYBERPUNK_PLAY_HALF_Z } from './CyberpunkCityData';
 
@@ -202,6 +204,9 @@ function bakeRelaxedArmDrop(
   upperArm.updateMatrixWorld(true);
 }
 
+const npcMatCacheFull = new WeakMap<THREE.Material, THREE.Material>();
+const npcMatCacheLow = new WeakMap<THREE.Material, THREE.Material>();
+
 function buildDownloadedGlbCivilian(
   tpl: LoadedGlbTemplate,
   heightMeters: number,
@@ -209,6 +214,7 @@ function buildDownloadedGlbCivilian(
   isLowEnd = false
 ): SkinnedCivilianRig {
   const modelGroup = fitGlbInstance(tpl, { skinned: true, uniformHeight: heightMeters });
+  const cache = isLowEnd ? npcMatCacheLow : npcMatCacheFull;
 
   modelGroup.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -219,8 +225,26 @@ function buildDownloadedGlbCivilian(
 
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const next = mats.map((orig) => {
-      const m = orig.clone() as THREE.MeshStandardMaterial;
-      if (!m.isMeshStandardMaterial) return m;
+      const hit = cache.get(orig);
+      if (hit) return hit;
+
+      const std = orig as THREE.MeshStandardMaterial;
+      if (!std.isMeshStandardMaterial) {
+        cache.set(orig, orig);
+        return orig;
+      }
+
+      if (isLowEnd) {
+        const hasEm = std.emissive.r + std.emissive.g + std.emissive.b >= 0.02;
+        const lam = convertStandardToFastLambert(
+          std,
+          hasEm ? undefined : { emissiveHex: 0x1c162c, emissiveIntensity: 0.24 }
+        );
+        cache.set(orig, lam);
+        return lam;
+      }
+
+      const m = std.clone();
       m.flatShading = false;
       // Keep original vibrant downloaded character textures crisp & well-lit under sunset/neon!
       m.roughness = Math.max(0.45, Math.min(0.82, m.roughness ?? 0.68));
@@ -231,6 +255,7 @@ function buildDownloadedGlbCivilian(
         m.emissiveIntensity = 0.22;
       }
       m.needsUpdate = true;
+      cache.set(orig, m);
       return m;
     });
     mesh.material = Array.isArray(mesh.material) ? next : next[0];
@@ -330,7 +355,14 @@ export class DowntownNpcSystem {
   };
 
   private isLowEnd: boolean;
+  private disposed = false;
+  private frameTick = 0;
   private npcShadowMat: THREE.MeshBasicMaterial | null = null;
+  private npcShadowGeo: THREE.PlaneGeometry | null = null;
+
+  public dispose(): void {
+    this.disposed = true;
+  }
 
   private getNpcShadowMat(): THREE.MeshBasicMaterial {
     if (this.npcShadowMat) return this.npcShadowMat;
@@ -355,7 +387,10 @@ export class DowntownNpcSystem {
   }
 
   private addFootShadow(root: THREE.Group): void {
-    const disc = new THREE.Mesh(new THREE.PlaneGeometry(0.84, 0.84), this.getNpcShadowMat());
+    if (!this.npcShadowGeo) {
+      this.npcShadowGeo = new THREE.PlaneGeometry(0.84, 0.84);
+    }
+    const disc = new THREE.Mesh(this.npcShadowGeo, this.getNpcShadowMat());
     disc.rotation.x = -Math.PI / 2;
     disc.position.y = 0.014;
     root.add(disc);
@@ -442,10 +477,13 @@ export class DowntownNpcSystem {
       this.actors.push(actor);
 
       void loadDowntownGlb(`npcs/${glbId}.glb`, 0).then((tpl) => {
-        if (!tpl) return;
-        const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, false, this.isLowEnd);
-        actor.root.add(rig.modelGroup);
-        actor.rig = rig;
+        if (!tpl || this.disposed) return;
+        scheduleGlbAttach(() => {
+          if (this.disposed) return;
+          const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, false, this.isLowEnd);
+          actor.root.add(rig.modelGroup);
+          actor.rig = rig;
+        });
       });
     }
   }
@@ -496,10 +534,13 @@ export class DowntownNpcSystem {
       this.actors.push(actor);
 
       void loadDowntownGlb(`npcs/${glbId}.glb`, 0).then((tpl) => {
-        if (!tpl) return;
-        const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, true, this.isLowEnd);
-        actor.root.add(rig.modelGroup);
-        actor.rig = rig;
+        if (!tpl || this.disposed) return;
+        scheduleGlbAttach(() => {
+          if (this.disposed) return;
+          const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, true, this.isLowEnd);
+          actor.root.add(rig.modelGroup);
+          actor.rig = rig;
+        });
       });
     }
   }
@@ -507,10 +548,30 @@ export class DowntownNpcSystem {
   public update(dt: number, elapsed: number, playerPos?: THREE.Vector3): void {
     const stepDt = Math.min(dt, 0.05);
     if (stepDt <= 0) return;
+    this.frameTick = (this.frameTick + 1) & 0x7fffffff;
+    const maxDrawDistSq = this.isLowEnd ? 56 * 56 : 96 * 96;
+    const lodHalfRateDistSq = this.isLowEnd ? 26 * 26 : 52 * 52;
 
     for (let i = 0; i < this.actors.length; i++) {
       const a = this.actors[i];
-      if (!a.root.visible) continue;
+      if (this.isLowEnd && a.root.userData.lowEndOptional) {
+        if (a.root.visible) a.root.visible = false;
+        continue;
+      }
+
+      let distToPlayerSq = 0;
+      if (playerPos) {
+        const pdx = a.pos.x - playerPos.x;
+        const pdz = a.pos.z - playerPos.z;
+        distToPlayerSq = pdx * pdx + pdz * pdz;
+        const withinRange = distToPlayerSq <= maxDrawDistSq;
+        if (a.root.visible !== withinRange) {
+          a.root.visible = withinRange;
+        }
+        if (!withinRange) continue;
+      } else if (!a.root.visible) {
+        continue;
+      }
 
       if (a.isStaticCrowd) {
         // Natural relaxed street-crowd presence beside supercars & storefronts (gentle breathing & looking around!)
@@ -681,6 +742,10 @@ export class DowntownNpcSystem {
       const kneeAmp = hasArms ? 0.74 : 0.54;
       if (fwdStep > 0.0001) {
         a.walkPhase += fwdStep / Math.max(0.25, legLen * strideAmp);
+      }
+      // Half-rate skeletal pose updates for distant walkers (looks smooth >26m away, halves bone quaternion CPU!)
+      if (distToPlayerSq > lodHalfRateDistSq && ((this.frameTick + i) & 1) === 1) {
+        continue;
       }
       const p = a.walkPhase;
       const w = a.blendWalk;

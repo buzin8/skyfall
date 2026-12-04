@@ -26,6 +26,7 @@ export interface BuiltLevel {
   dustParticles: THREE.Points;
   mapBounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   updateAtmosphere: (dt: number, elapsed: number, playerPos?: THREE.Vector3) => void;
+  dispose?: () => void;
 }
 
 export class LevelBuilder {

@@ -53,6 +53,8 @@ export class RemotePlayer {
   private hitFlashTimer = 0;
   private recoilKick = 0;
   private wallTuck = 0;
+  private cachedWallTuckTarget = 0;
+  private wallTuckTick = Math.floor(Math.random() * 3);
 
   // Articulated 2-stage ragdoll collapse state (zero floor-clipping!)
   private deathAnim = 0;
@@ -366,24 +368,32 @@ export class RemotePlayer {
     this.recoilKick = Math.max(0, this.recoilKick - dt * 9.5);
     const moveSpeed = Math.hypot(localFwd, localLeft);
 
-    // Real-time 3rd-person CQB wall-proximity barrel tuck (prevents rifle barrel from EVER poking through walls!)
-    let targetWallTuck = 0;
-    if (colliders && colliders.length > 0) {
-      const chestY = this.pos.y + THREE.MathUtils.lerp(1.32, 0.94, this.crouchAmount);
-      const clearance = measureForwardWallClearance(
-        this.pos.x,
-        chestY,
-        this.pos.z,
-        sinY,
-        cosY,
-        1.18,
-        colliders,
-        ramps
-      );
-      targetWallTuck = THREE.MathUtils.clamp((1.16 - clearance) / 0.54, 0, 1);
+    // Real-time 3rd-person CQB wall-proximity barrel tuck (throttled to ~20 Hz since wallTuck exponentially lerps!)
+    this.wallTuckTick = (this.wallTuckTick + 1) % 3;
+    if (this.wallTuckTick === 0) {
+      let targetWallTuck = 0;
+      if (colliders && colliders.length > 0) {
+        const chestY = this.pos.y + THREE.MathUtils.lerp(1.32, 0.94, this.crouchAmount);
+        const clearance = measureForwardWallClearance(
+          this.pos.x,
+          chestY,
+          this.pos.z,
+          sinY,
+          cosY,
+          1.18,
+          colliders,
+          ramps
+        );
+        targetWallTuck = THREE.MathUtils.clamp((1.16 - clearance) / 0.54, 0, 1);
+      }
+      this.cachedWallTuckTarget = targetWallTuck;
     }
-    const tuckRate = targetWallTuck > this.wallTuck ? 22 : 12;
-    this.wallTuck = THREE.MathUtils.lerp(this.wallTuck, targetWallTuck, 1 - Math.exp(-tuckRate * dt));
+    const tuckRate = this.cachedWallTuckTarget > this.wallTuck ? 22 : 12;
+    this.wallTuck = THREE.MathUtils.lerp(
+      this.wallTuck,
+      this.cachedWallTuckTarget,
+      1 - Math.exp(-tuckRate * dt)
+    );
 
     if (this.rig.isSkinned && this.rig.mixer && this.rig.actions) {
       const expSmooth = 1 - Math.exp(-10 * dt);
