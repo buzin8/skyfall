@@ -10,6 +10,7 @@ import {
   MapId,
   WeaponId,
 } from '../types';
+import { MqttWssLink, RELAY_BROKERS } from './WssRelayTransport';
 
 export interface NetVec3 {
   x: number;
@@ -149,6 +150,7 @@ export interface MatchEndPayload {
 type WirePacket =
   | { type: 'JOIN_REQ'; playerId: string; name: string; characterId?: CharacterId }
   | { type: 'WELCOME'; state: LobbyState; assignedId: string }
+  | { type: 'LINK_CONFIRM'; playerId: string }
   | { type: 'JOIN_REJECT'; reason: string }
   | { type: 'SWITCH_TEAM'; playerId: string; team: LobbyTeam }
   | { type: 'SELECT_CHARACTER'; playerId: string; characterId: CharacterId }
@@ -173,9 +175,12 @@ type WirePacket =
   | { type: 'LOOT_PICKED'; data: NetLootPickupPayload }
   | { type: 'KEEPALIVE' };
 
-interface LocalEnvelope {
+type TransportKind = 'local' | 'webrtc' | 'relay';
+
+interface Envelope {
   fromId: string;
   toId: string; // '*' or target playerId
+  excludeId?: string;
   packet: WirePacket;
 }
 
@@ -206,27 +211,27 @@ export interface MultiplayerCallbacks {
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_PREFIX = 'skyfall-tdm-';
 const LEGACY_PEER_PREFIX = 'sunfire-tdm-';
+const RELAY_TOPIC_PREFIX = 'skyfall/tdm/v1/';
 
+// Fast, verified STUN servers only (dead TURN relays like openrelay.metered.ca stall ICE for 15-30s!).
+// Strict Symmetric NAT / 4G/5G CGNAT / firewall peers automatically route over our WSS Cloud Relay.
 const ICE_CONFIG: RTCConfiguration = {
-  iceCandidatePoolSize: 4,
+  iceCandidatePoolSize: 2,
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:global.stun.twilio.com:3478' },
-    // Public TURN relays so friends on different Wi-Fi / 4G / 5G mobile hotspots & symmetric NATs connect reliably!
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:80?transport=tcp',
-        'turn:openrelay.metered.ca:443',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
   ],
 };
+
+function relayTopicC2H(code: string): string {
+  return `${RELAY_TOPIC_PREFIX}${code}/c2h`;
+}
+
+function relayTopicH2C(code: string): string {
+  return `${RELAY_TOPIC_PREFIX}${code}/h2c`;
+}
 
 function generateRoomCode(): string {
   let out = '';
@@ -239,6 +244,14 @@ function generateRoomCode(): string {
 function generatePlayerId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `p_${Date.now().toString(36)}_${rand}`;
+}
+
+function getNetModeOverride(): 'relay' | 'p2p' | null {
+  try {
+    const mode = new URLSearchParams(window.location.search).get('net');
+    if (mode === 'relay' || mode === 'p2p') return mode;
+  } catch {}
+  return null;
 }
 
 export function sanitizePlayerName(raw: string): string {
@@ -264,19 +277,55 @@ export class MultiplayerManager {
   public lobbyState: LobbyState | null = null;
 
   private peer: Peer | null = null;
-  private hostConn: DataConnection | null = null; // client -> host
-  private clientConns = new Map<string, DataConnection>(); // host -> peerId
-  private clientTransport = new Map<string, 'webrtc' | 'local'>();
-  private activeClientLink: 'webrtc' | 'local' | null = null;
+  private hostConn: DataConnection | null = null; // client -> host (WebRTC)
+  private clientConns = new Map<string, DataConnection>(); // host -> client WebRTC
+  private clientTransport = new Map<string, TransportKind>();
+  private clientRelayBroker = new Map<string, string>(); // host -> client's active relay broker URL
+  private relayLastSeen = new Map<string, number>();
+  private activeClientLink: TransportKind | null = null;
   private bcChannels: BroadcastChannel[] = [];
+
+  // WSS Cloud Relay links
+  private hostRelayLinks = new Map<string, MqttWssLink>();
+  private hostRelayRetryTimers = new Map<string, number>();
+  private clientRelayLink: MqttWssLink | null = null;
+  private clientRelayRoomCode: string | null = null;
+  private clientRelayReconnectTimeout: number | null = null;
+
+  // Host PeerJS state (prevents silent room-code wipe after tab sleep / ghost peer ID!)
+  private hostPeerOpenedOnce = false;
+  private hostPeerOpen = false;
+  private hostCharacterId: CharacterId = 'shadow';
+
+  // Timers
   private joinTimeout: number | null = null;
   private joinRetryInterval: number | null = null;
+  private relayStartTimeout: number | null = null;
+  private relayRetryInterval: number | null = null;
+  private relayBrokerFailoverTimeout: number | null = null;
   private hostReconnectTimeout: number | null = null;
   private keepaliveInterval: number | null = null;
 
   constructor(private cb: MultiplayerCallbacks) {
     window.addEventListener('beforeunload', () => {
       this.sendDisconnectNotice();
+    });
+
+    // When returning from WhatsApp/Discord after sharing a Team Code, immediately revive
+    // signaling or relay sockets without ever changing the room code!
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !this.connected) return;
+      if (this.isHost && this.lobbyState) {
+        if (this.peer && this.peer.disconnected && !this.peer.destroyed) {
+          try {
+            this.peer.reconnect();
+          } catch {}
+        }
+        this.ensureHostRelaysAlive(this.lobbyState.code);
+        this.broadcastFromHost({ type: 'KEEPALIVE' });
+      } else if (!this.isHost) {
+        this.sendToHost({ type: 'KEEPALIVE' });
+      }
     });
   }
 
@@ -286,6 +335,7 @@ export class MultiplayerManager {
       if (!this.connected) return;
       if (this.isHost) {
         this.broadcastFromHost({ type: 'KEEPALIVE' });
+        this.sweepStaleRelayClients();
       } else {
         this.sendToHost({ type: 'KEEPALIVE' });
       }
@@ -296,6 +346,20 @@ export class MultiplayerManager {
     if (this.keepaliveInterval !== null) {
       window.clearInterval(this.keepaliveInterval);
       this.keepaliveInterval = null;
+    }
+  }
+
+  private sweepStaleRelayClients(): void {
+    if (!this.isHost || !this.lobbyState) return;
+    const now = Date.now();
+    // Generous 65s timeout so players alt-tabbed in background browsers aren't falsely kicked
+    const STALE_MS = 65000;
+    for (const [playerId, transport] of [...this.clientTransport.entries()]) {
+      if (transport !== 'relay') continue;
+      const last = this.relayLastSeen.get(playerId) ?? now;
+      if (now - last > STALE_MS) {
+        this.removePlayerFromHost(playerId);
+      }
     }
   }
 
@@ -329,8 +393,12 @@ export class MultiplayerManager {
 
     this.leaveLobby(false);
     const code = generateRoomCode();
+    const netMode = getNetModeOverride();
     this.isHost = true;
     this.connected = true;
+    this.hostPeerOpenedOnce = false;
+    this.hostPeerOpen = false;
+    this.hostCharacterId = characterId;
     this.lobbyState = {
       code,
       map,
@@ -364,15 +432,102 @@ export class MultiplayerManager {
     this.cb.onLobbyState(this.cloneLobbyState());
     this.startKeepalive();
 
-    // 1. Instant same-browser BroadcastChannel link (supports both skyfall-tdm & legacy sunfire-tdm tabs!)
-    this.openBroadcastChannel(code);
+    // 1. Instant same-browser BroadcastChannel link (unless testing online-only mode)
+    if (netMode === null) {
+      this.openBroadcastChannel(code);
+    }
 
-    // 2. Public WebRTC PeerJS host node with automatic signaling recovery
-    this.registerHostPeer(code, name, map);
+    // 2. Firewall- & 4G/5G CGNAT-proof WSS Cloud Relay (multi-broker redundancy!)
+    this.openHostRelayLinks(code);
+
+    // 3. Direct PeerJS WebRTC P2P host node (fast ultra-low-latency direct UDP when NAT permits)
+    if (netMode !== 'relay') {
+      this.registerHostPeer(code, name, map, characterId);
+    }
     return true;
   }
 
-  private registerHostPeer(code: string, name: string, map: MapId): void {
+  private hasReadyHostRelay(): boolean {
+    for (const link of this.hostRelayLinks.values()) {
+      if (link.ready) return true;
+    }
+    return false;
+  }
+
+  private updateHostOnlineStatus(): void {
+    if (!this.isHost || !this.lobbyState) return;
+    if (this.hostPeerOpen || this.hasReadyHostRelay()) {
+      this.cb.onStatus('ONLINE // SHARE TEAM CODE WITH FRIENDS', true);
+    }
+  }
+
+  private openHostRelayLinks(code: string): void {
+    // Connect to all public MQTT-over-WSS relay brokers simultaneously so whichever broker
+    // a remote friend's ISP/firewall reaches best will always have the host listening!
+    for (const url of RELAY_BROKERS) {
+      this.connectHostRelayBroker(code, url);
+    }
+  }
+
+  private ensureHostRelaysAlive(code: string): void {
+    for (const url of RELAY_BROKERS) {
+      const existing = this.hostRelayLinks.get(url);
+      if (!existing || existing.closed) {
+        this.connectHostRelayBroker(code, url);
+      }
+    }
+  }
+
+  private connectHostRelayBroker(code: string, brokerUrl: string): void {
+    if (!this.isHost || !this.lobbyState || this.lobbyState.code !== code) return;
+    const prevTimer = this.hostRelayRetryTimers.get(brokerUrl);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      this.hostRelayRetryTimers.delete(brokerUrl);
+    }
+    const prevLink = this.hostRelayLinks.get(brokerUrl);
+    if (prevLink) {
+      prevLink.close();
+      this.hostRelayLinks.delete(brokerUrl);
+    }
+
+    const link = new MqttWssLink(
+      brokerUrl,
+      relayTopicC2H(code),
+      {
+        onReady: () => {
+          if (this.hostRelayLinks.get(brokerUrl) !== link || !this.isHost) return;
+          this.updateHostOnlineStatus();
+        },
+        onMessage: (raw) => {
+          if (this.hostRelayLinks.get(brokerUrl) !== link || !this.isHost) return;
+          const env = raw as Envelope | undefined;
+          if (!env || !env.packet || env.fromId === this.localPlayerId) return;
+          if (env.toId !== '*' && env.toId !== this.localPlayerId) return;
+          this.relayLastSeen.set(env.fromId, Date.now());
+          this.handleHostPacket(env.packet, env.fromId, 'relay', undefined, brokerUrl);
+        },
+        onClose: () => {
+          if (this.hostRelayLinks.get(brokerUrl) !== link) return;
+          this.hostRelayLinks.delete(brokerUrl);
+          if (!this.isHost || !this.lobbyState || this.lobbyState.code !== code) return;
+          // Quietly reconnect this broker in 3s while keeping the room and code intact!
+          const timer = window.setTimeout(() => {
+            this.hostRelayRetryTimers.delete(brokerUrl);
+            if (this.isHost && this.lobbyState && this.lobbyState.code === code) {
+              this.connectHostRelayBroker(code, brokerUrl);
+            }
+          }, 3000);
+          this.hostRelayRetryTimers.set(brokerUrl, timer);
+        },
+      },
+      5500
+    );
+
+    this.hostRelayLinks.set(brokerUrl, link);
+  }
+
+  private registerHostPeer(code: string, name: string, map: MapId, characterId: CharacterId): void {
     if (!this.isHost || !this.lobbyState || this.lobbyState.code !== code) return;
     if (this.hostReconnectTimeout !== null) {
       window.clearTimeout(this.hostReconnectTimeout);
@@ -391,7 +546,9 @@ export class MultiplayerManager {
 
       peer.on('open', () => {
         if (this.peer !== peer) return;
-        this.cb.onStatus('ONLINE // SHARE TEAM CODE WITH FRIENDS', true);
+        this.hostPeerOpenedOnce = true;
+        this.hostPeerOpen = true;
+        this.updateHostOnlineStatus();
       });
 
       peer.on('connection', (conn) => {
@@ -400,36 +557,61 @@ export class MultiplayerManager {
 
       peer.on('disconnected', () => {
         if (this.peer !== peer || peer.destroyed || !this.isHost) return;
-        this.cb.onStatus('RECONNECTING SIGNALING...', false);
+        this.hostPeerOpen = false;
+        if (!this.hasReadyHostRelay()) {
+          this.cb.onStatus('RECONNECTING SIGNALING...', false);
+        }
         try {
           peer.reconnect();
         } catch {
-          this.scheduleHostReconnect(code, name, map);
+          this.scheduleHostReconnect(code, name, map, characterId, 3000);
         }
       });
 
       peer.on('error', (err) => {
         if (this.peer !== peer || !this.isHost) return;
-        if (err?.type === 'unavailable-id' && this.lobbyState && !this.lobbyState.inMatch) {
-          // Rare code collision — automatically regenerate a clean code and re-host!
-          this.hostLobby(name, map);
+        this.hostPeerOpen = false;
+        if (err?.type === 'unavailable-id') {
+          const onlyHostAndBots =
+            this.lobbyState !== null &&
+            !this.lobbyState.inMatch &&
+            this.lobbyState.players.every((p) => p.isHost || p.isBot);
+          // ONLY regenerate a brand new room code if this was a true initial collision BEFORE
+          // the host ever went online! Never silently change the code after tab-sleep ghosting!
+          if (!this.hostPeerOpenedOnce && onlyHostAndBots) {
+            this.hostLobby(name, map, this.hostCharacterId);
+            return;
+          }
+          // Ghost PeerJS ID after tab sleep: keep exact same Team Code & WSS Relay live,
+          // and quietly retry reclaiming the PeerJS ID once the cloud server clears the ghost!
+          this.scheduleHostReconnect(code, name, map, characterId, 5000);
           return;
         }
-        this.cb.onStatus('RECONNECTING ONLINE LOBBY...', false);
-        this.scheduleHostReconnect(code, name, map);
+        if (!this.hasReadyHostRelay()) {
+          this.cb.onStatus('RECONNECTING ONLINE LOBBY...', false);
+        }
+        this.scheduleHostReconnect(code, name, map, characterId, 3000);
       });
     } catch {
-      this.cb.onStatus('LOCAL MULTI-TAB READY', true);
+      if (!this.hasReadyHostRelay()) {
+        this.cb.onStatus('LOCAL MULTI-TAB READY', true);
+      }
     }
   }
 
-  private scheduleHostReconnect(code: string, name: string, map: MapId): void {
+  private scheduleHostReconnect(
+    code: string,
+    name: string,
+    map: MapId,
+    characterId: CharacterId,
+    delayMs: number
+  ): void {
     if (this.hostReconnectTimeout !== null || !this.isHost) return;
     this.hostReconnectTimeout = window.setTimeout(() => {
       this.hostReconnectTimeout = null;
       if (!this.isHost || !this.lobbyState || this.lobbyState.code !== code) return;
-      this.registerHostPeer(code, name, map);
-    }, 2500);
+      this.registerHostPeer(code, name, map, characterId);
+    }, delayMs);
   }
 
   public joinLobby(rawName: string, rawCode: string, characterId: CharacterId = 'shadow'): boolean {
@@ -448,165 +630,305 @@ export class MultiplayerManager {
     this.isHost = false;
     this.connected = false;
     this.activeClientLink = null;
+    this.clientRelayRoomCode = code;
+    const netMode = getNetModeOverride();
     this.cb.onStatus(`CONNECTING TO ${code}...`, false);
 
-    // 1. Try instant BroadcastChannel first (same-origin tabs connect in < 15ms)
-    this.openBroadcastChannel(code);
-    this.postLocal('*', { type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId });
-
-    // 2. Simultaneously connect over PeerJS WebRTC (with automatic legacy sunfire-tdm- fallback + 1s host-warmup & ICE retry!)
-    let triedLegacyPrefix = false;
-    let retriedOnce = false;
-    let retriedIce = false;
-    let activePrefix = PEER_PREFIX;
-
-    try {
-      const peer = new Peer({ config: ICE_CONFIG, debug: 0 });
-      this.peer = peer;
-
-      const connectToHost = (prefix: string) => {
-        if (this.peer !== peer || this.connected || this.activeClientLink === 'local') return;
-        activePrefix = prefix;
-        this.cb.onStatus(`LOCATING LOBBY ${code}...`, false);
-
-        if (this.hostConn) {
-          try {
-            this.hostConn.close();
-          } catch {}
-          this.hostConn = null;
+    // 1. Instant BroadcastChannel for same-browser tabs (< 15ms)
+    if (netMode === null) {
+      this.openBroadcastChannel(code);
+      this.postLocal('*', { type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId });
+      window.setTimeout(() => {
+        if (!this.connected && !this.isHost && this.bcChannels.length > 0) {
+          this.postLocal('*', { type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId });
         }
-
-        const conn = peer.connect(`${prefix}${code}`, {
-          reliable: true,
-          serialization: 'json',
-        });
-        this.hostConn = conn;
-
-        const sendJoinReq = () => {
-          if (this.connected || this.activeClientLink === 'local' || this.hostConn !== conn) return;
-          if (conn.open || conn.dataChannel?.readyState === 'open') {
-            try {
-              conn.send({ type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId } satisfies WirePacket);
-            } catch {}
-          }
-        };
-
-        const onConnOpen = () => {
-          if (this.hostConn !== conn) return;
-          if (this.activeClientLink === 'local') {
-            try {
-              conn.close();
-            } catch {}
-            return;
-          }
-          this.cb.onStatus(`JOINING ${code}...`, false);
-          sendJoinReq();
-          this.clearJoinRetry();
-          this.joinRetryInterval = window.setInterval(() => {
-            if (this.connected || this.hostConn !== conn) {
-              this.clearJoinRetry();
-              return;
-            }
-            sendJoinReq();
-          }, 1200);
-        };
-
-        conn.on('open', onConnOpen);
-        if (conn.open) {
-          onConnOpen();
-        }
-        conn.on('iceStateChanged', (iceState) => {
-          if (this.connected || this.hostConn !== conn) return;
-          if (iceState === 'checking') {
-            this.cb.onStatus(`ESTABLISHING P2P LINK...`, false);
-          } else if (iceState === 'failed') {
-            if (!retriedIce) {
-              retriedIce = true;
-              this.cb.onStatus(`RETRYING RELAY LINK TO ${code}...`, false);
-              window.setTimeout(() => {
-                if (this.peer === peer && !this.connected && this.activeClientLink !== 'local') {
-                  connectToHost(activePrefix);
-                }
-              }, 800);
-              return;
-            }
-            this.clearJoinTimers();
-            this.leaveLobby(false);
-            this.cb.onError(
-              `Network firewall/NAT blocked P2P to "${code}". Try switching Wi-Fi or ask the other player to host.`
-            );
-          }
-        });
-        conn.on('data', (raw) => {
-          if (this.activeClientLink === 'local') return;
-          this.handleClientPacket(raw as WirePacket, 'webrtc');
-        });
-        conn.on('close', () => {
-          if (this.activeClientLink === 'webrtc' && this.connected) {
-            this.handleHostDrop();
-          }
-        });
-        conn.on('error', () => {
-          // Handled by peer error / timeout fallback
-        });
-      };
-
-      peer.on('open', () => {
-        if (this.peer !== peer || this.activeClientLink === 'local') return;
-        connectToHost(PEER_PREFIX);
-      });
-
-      peer.on('error', (err) => {
-        if (this.peer !== peer || this.connected || this.activeClientLink === 'local') return;
-        if (err?.type === 'peer-unavailable') {
-          // 1) If host is still running an older cached tab with sunfire-tdm-, automatically try it!
-          if (!triedLegacyPrefix && activePrefix === PEER_PREFIX) {
-            triedLegacyPrefix = true;
-            connectToHost(LEGACY_PEER_PREFIX);
-            return;
-          }
-          // 2) Give the host 1.5s to finish registering on PeerJS if they literally just clicked HOST LOBBY
-          if (!retriedOnce) {
-            retriedOnce = true;
-            this.cb.onStatus(`WAITING FOR HOST ${code}...`, false);
-            window.setTimeout(() => {
-              if (this.peer === peer && !this.connected && this.activeClientLink !== 'local') {
-                connectToHost(PEER_PREFIX);
-              }
-            }, 1500);
-            return;
-          }
-          this.clearJoinTimers();
-          this.leaveLobby(false);
-          this.cb.onError(`Lobby "${code}" not found. Make sure the host is online and check the Team Code.`);
-          return;
-        }
-        if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
-          this.cb.onStatus('SIGNALING RETRY...', false);
-          try {
-            if (!peer.destroyed && peer.disconnected) peer.reconnect();
-          } catch {}
-        }
-      });
-    } catch {
-      // Fallback relies on BroadcastChannel
+      }, 500);
     }
 
-    // Also retry BroadcastChannel JOIN_REQ once after 500ms in case local host tab was waking up
-    window.setTimeout(() => {
-      if (!this.connected && !this.isHost && this.bcChannels.length > 0) {
-        this.postLocal('*', { type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId });
+    // 2. Warm up WSS Cloud Relay in parallel so strict NAT / 4G / 5G CGNAT / firewall peers
+    //    join seamlessly without waiting for WebRTC ICE to stall!
+    let relayJoinActive = false;
+    let relayBrokerIdx = 0;
+
+    const sendRelayJoinReq = () => {
+      if (this.connected || this.isHost || this.activeClientLink !== null) return;
+      if (!this.clientRelayLink?.ready) return;
+      this.clientRelayLink.publish(relayTopicC2H(code), {
+        fromId: this.localPlayerId,
+        toId: '*',
+        packet: { type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId },
+      } satisfies Envelope);
+    };
+
+    const connectClientRelayBroker = (idx: number) => {
+      if (this.connected || this.isHost || this.activeClientLink !== null) return;
+      if (idx >= RELAY_BROKERS.length) return;
+      relayBrokerIdx = idx;
+      const brokerUrl = RELAY_BROKERS[idx];
+
+      if (this.relayBrokerFailoverTimeout !== null) {
+        window.clearTimeout(this.relayBrokerFailoverTimeout);
+        this.relayBrokerFailoverTimeout = null;
       }
-    }, 500);
+      if (this.clientRelayLink) {
+        this.clientRelayLink.close();
+        this.clientRelayLink = null;
+      }
+
+      const link = new MqttWssLink(
+        brokerUrl,
+        relayTopicH2C(code),
+        {
+          onReady: () => {
+            if (this.clientRelayLink !== link || this.connected || this.isHost) return;
+            if (relayJoinActive) {
+              sendRelayJoinReq();
+            }
+          },
+          onMessage: (raw) => {
+            if (this.clientRelayLink !== link || this.isHost) return;
+            const env = raw as Envelope | undefined;
+            if (!env || !env.packet || env.fromId === this.localPlayerId) return;
+            if (env.excludeId === this.localPlayerId) return;
+            if (env.toId !== '*' && env.toId !== this.localPlayerId) return;
+            this.handleClientPacket(env.packet, 'relay');
+          },
+          onClose: () => {
+            if (this.clientRelayLink !== link) return;
+            this.clientRelayLink = null;
+            if (this.connected && this.activeClientLink === 'relay') {
+              // Mid-match relay blip: attempt one clean auto-reconnect before declaring host drop!
+              this.attemptClientRelayReconnect(code, brokerUrl);
+              return;
+            }
+            if (!this.connected && !this.isHost) {
+              connectClientRelayBroker((relayBrokerIdx + 1) % RELAY_BROKERS.length);
+            }
+          },
+        },
+        4500
+      );
+
+      this.clientRelayLink = link;
+
+      // If this broker hasn't delivered WELCOME after 4.8s, rotate cleanly to the next broker!
+      this.relayBrokerFailoverTimeout = window.setTimeout(() => {
+        this.relayBrokerFailoverTimeout = null;
+        if (this.connected || this.isHost || this.clientRelayLink !== link) return;
+        connectClientRelayBroker((relayBrokerIdx + 1) % RELAY_BROKERS.length);
+      }, 4800);
+    };
+
+    const activateRelayJoin = (reasonStatus?: string) => {
+      if (relayJoinActive || this.connected || this.isHost || this.activeClientLink !== null) return;
+      relayJoinActive = true;
+      if (this.relayStartTimeout !== null) {
+        window.clearTimeout(this.relayStartTimeout);
+        this.relayStartTimeout = null;
+      }
+      if (reasonStatus) {
+        this.cb.onStatus(reasonStatus, false);
+      }
+      sendRelayJoinReq();
+      if (this.relayRetryInterval !== null) {
+        window.clearInterval(this.relayRetryInterval);
+      }
+      this.relayRetryInterval = window.setInterval(() => {
+        if (this.connected || this.isHost || this.activeClientLink !== null) {
+          if (this.relayRetryInterval !== null) {
+            window.clearInterval(this.relayRetryInterval);
+            this.relayRetryInterval = null;
+          }
+          return;
+        }
+        sendRelayJoinReq();
+      }, 1200);
+    };
+
+    // Start warming up Relay Broker #0 immediately!
+    connectClientRelayBroker(0);
+
+    if (netMode === 'relay') {
+      // Forced WSS Cloud Relay mode (great for strict firewalls & automated QA!)
+      activateRelayJoin(`CONNECTING VIA CLOUD RELAY TO ${code}...`);
+    } else {
+      // Give direct WebRTC P2P a 1.6s head start on normal Wi-Fi; if not connected by 1.6s
+      // (or instantly on ICE fail / peer-unavailable), seamlessly race WSS Cloud Relay too!
+      this.relayStartTimeout = window.setTimeout(() => {
+        this.relayStartTimeout = null;
+        activateRelayJoin(`CONNECTING ONLINE TO ${code}...`);
+      }, 1600);
+
+      // 3. Direct PeerJS WebRTC P2P connection (fast STUN-only, zero dead TURN stalls!)
+      let triedLegacyPrefix = false;
+      let retriedOnce = false;
+      let activePrefix = PEER_PREFIX;
+
+      try {
+        const peer = new Peer({ config: ICE_CONFIG, debug: 0 });
+        this.peer = peer;
+
+        const connectToHost = (prefix: string) => {
+          if (this.peer !== peer || this.connected || this.activeClientLink !== null) return;
+          activePrefix = prefix;
+          this.cb.onStatus(`LOCATING LOBBY ${code}...`, false);
+
+          if (this.hostConn) {
+            try {
+              this.hostConn.close();
+            } catch {}
+            this.hostConn = null;
+          }
+
+          const conn = peer.connect(`${prefix}${code}`, {
+            reliable: true,
+            serialization: 'json',
+          });
+          this.hostConn = conn;
+
+          const sendJoinReq = () => {
+            if (this.connected || this.activeClientLink !== null || this.hostConn !== conn) return;
+            if (conn.open || conn.dataChannel?.readyState === 'open') {
+              try {
+                conn.send({ type: 'JOIN_REQ', playerId: this.localPlayerId, name, characterId } satisfies WirePacket);
+              } catch {}
+            }
+          };
+
+          const onConnOpen = () => {
+            if (this.hostConn !== conn) return;
+            if (this.activeClientLink !== null) {
+              try {
+                conn.close();
+              } catch {}
+              return;
+            }
+            this.cb.onStatus(`JOINING ${code}...`, false);
+            sendJoinReq();
+            this.clearJoinRetry();
+            this.joinRetryInterval = window.setInterval(() => {
+              if (this.connected || this.hostConn !== conn) {
+                this.clearJoinRetry();
+                return;
+              }
+              sendJoinReq();
+            }, 1100);
+          };
+
+          conn.on('open', onConnOpen);
+          if (conn.open) {
+            onConnOpen();
+          }
+          conn.on('iceStateChanged', (iceState) => {
+            if (this.connected || this.hostConn !== conn) return;
+            if (iceState === 'checking') {
+              this.cb.onStatus(`ESTABLISHING P2P LINK...`, false);
+            } else if (iceState === 'failed' || iceState === 'disconnected') {
+              // Strict NAT / mobile hotspot blocked direct UDP P2P -> immediately switch to WSS Cloud Relay!
+              activateRelayJoin(`CONNECTING VIA CLOUD RELAY...`);
+            }
+          });
+          conn.on('data', (raw) => {
+            if (this.activeClientLink && this.activeClientLink !== 'webrtc') return;
+            this.handleClientPacket(raw as WirePacket, 'webrtc');
+          });
+          conn.on('close', () => {
+            if (this.activeClientLink === 'webrtc' && this.connected) {
+              this.handleHostDrop();
+            }
+          });
+          conn.on('error', () => {
+            activateRelayJoin(`CONNECTING VIA CLOUD RELAY...`);
+          });
+        };
+
+        peer.on('open', () => {
+          if (this.peer !== peer || this.activeClientLink !== null) return;
+          connectToHost(PEER_PREFIX);
+        });
+
+        peer.on('error', (err) => {
+          if (this.peer !== peer || this.connected || this.activeClientLink !== null) return;
+          if (err?.type === 'peer-unavailable') {
+            // Immediately also try WSS Cloud Relay (Host may already be live on Relay while PeerJS recovers!)
+            activateRelayJoin(`CONNECTING VIA CLOUD RELAY...`);
+            if (!triedLegacyPrefix && activePrefix === PEER_PREFIX) {
+              triedLegacyPrefix = true;
+              connectToHost(LEGACY_PEER_PREFIX);
+              return;
+            }
+            if (!retriedOnce) {
+              retriedOnce = true;
+              window.setTimeout(() => {
+                if (this.peer === peer && !this.connected && this.activeClientLink === null) {
+                  connectToHost(PEER_PREFIX);
+                }
+              }, 1800);
+            }
+            // Do NOT abort here — let WSS Cloud Relay complete the join or wait for joinTimeout!
+            return;
+          }
+          if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
+            activateRelayJoin(`CONNECTING VIA CLOUD RELAY...`);
+            try {
+              if (!peer.destroyed && peer.disconnected) peer.reconnect();
+            } catch {}
+          }
+        });
+      } catch {
+        activateRelayJoin(`CONNECTING VIA CLOUD RELAY...`);
+      }
+    }
 
     this.joinTimeout = window.setTimeout(() => {
       if (!this.connected) {
         this.leaveLobby(false);
-        this.cb.onError(`Could not reach lobby "${code}". Check the Team Code and make sure the host is online.`);
+        this.cb.onError(
+          `Could not reach lobby "${code}". Double-check the Team Code and make sure the host still has the lobby open.`
+        );
       }
-    }, 18000);
+    }, 22000);
 
     return true;
+  }
+
+  private attemptClientRelayReconnect(code: string, brokerUrl: string): void {
+    if (!this.connected || this.isHost || this.activeClientLink !== 'relay') return;
+    if (this.clientRelayReconnectTimeout !== null) return;
+    this.cb.onStatus('RECONNECTING RELAY...', false);
+
+    this.clientRelayReconnectTimeout = window.setTimeout(() => {
+      this.clientRelayReconnectTimeout = null;
+      if (!this.connected || this.isHost || this.activeClientLink !== 'relay') return;
+      const link = new MqttWssLink(
+        brokerUrl,
+        relayTopicH2C(code),
+        {
+          onReady: () => {
+            if (this.clientRelayLink !== link || !this.connected) return;
+            this.cb.onStatus('CONNECTED ONLINE (RELAY)', true);
+            this.sendToHost({ type: 'LINK_CONFIRM', playerId: this.localPlayerId });
+          },
+          onMessage: (raw) => {
+            if (this.clientRelayLink !== link || this.isHost) return;
+            const env = raw as Envelope | undefined;
+            if (!env || !env.packet || env.fromId === this.localPlayerId) return;
+            if (env.excludeId === this.localPlayerId) return;
+            if (env.toId !== '*' && env.toId !== this.localPlayerId) return;
+            this.handleClientPacket(env.packet, 'relay');
+          },
+          onClose: () => {
+            if (this.clientRelayLink !== link) return;
+            this.clientRelayLink = null;
+            if (this.connected && this.activeClientLink === 'relay') {
+              this.handleHostDrop();
+            }
+          },
+        },
+        5000
+      );
+      this.clientRelayLink = link;
+    }, 1500);
   }
 
   public setMap(map: MapId): void {
@@ -631,6 +953,7 @@ export class MultiplayerManager {
   public setCharacter(characterId: CharacterId): void {
     if (!this.lobbyState || this.lobbyState.inMatch) return;
     if (this.isHost) {
+      this.hostCharacterId = characterId;
       this.applySelectCharacterOnHost(this.localPlayerId, characterId);
     } else {
       this.sendToHost({ type: 'SELECT_CHARACTER', playerId: this.localPlayerId, characterId });
@@ -795,14 +1118,25 @@ export class MultiplayerManager {
       window.clearTimeout(this.hostReconnectTimeout);
       this.hostReconnectTimeout = null;
     }
+    for (const t of this.hostRelayRetryTimers.values()) {
+      window.clearTimeout(t);
+    }
+    this.hostRelayRetryTimers.clear();
+    if (this.clientRelayReconnectTimeout !== null) {
+      window.clearTimeout(this.clientRelayReconnectTimeout);
+      this.clientRelayReconnectTimeout = null;
+    }
     this.stopKeepalive();
     if (notify) {
       this.sendDisconnectNotice();
     }
     this.connected = false;
     this.isHost = false;
+    this.hostPeerOpenedOnce = false;
+    this.hostPeerOpen = false;
     this.lobbyState = null;
     this.activeClientLink = null;
+    this.clientRelayRoomCode = null;
 
     if (this.hostConn) {
       try {
@@ -817,12 +1151,22 @@ export class MultiplayerManager {
     }
     this.clientConns.clear();
     this.clientTransport.clear();
+    this.clientRelayBroker.clear();
+    this.relayLastSeen.clear();
 
     if (this.peer) {
       try {
         this.peer.destroy();
       } catch {}
       this.peer = null;
+    }
+    for (const link of this.hostRelayLinks.values()) {
+      link.close();
+    }
+    this.hostRelayLinks.clear();
+    if (this.clientRelayLink) {
+      this.clientRelayLink.close();
+      this.clientRelayLink = null;
     }
     for (const bc of this.bcChannels) {
       try {
@@ -854,6 +1198,18 @@ export class MultiplayerManager {
       this.joinTimeout = null;
     }
     this.clearJoinRetry();
+    if (this.relayStartTimeout !== null) {
+      window.clearTimeout(this.relayStartTimeout);
+      this.relayStartTimeout = null;
+    }
+    if (this.relayRetryInterval !== null) {
+      window.clearInterval(this.relayRetryInterval);
+      this.relayRetryInterval = null;
+    }
+    if (this.relayBrokerFailoverTimeout !== null) {
+      window.clearTimeout(this.relayBrokerFailoverTimeout);
+      this.relayBrokerFailoverTimeout = null;
+    }
   }
 
   private openBroadcastChannel(code: string): void {
@@ -862,8 +1218,9 @@ export class MultiplayerManager {
       const bc = new BroadcastChannel(`${prefix}${code}`);
       this.bcChannels.push(bc);
       bc.onmessage = (ev) => {
-        const env = ev.data as LocalEnvelope | undefined;
+        const env = ev.data as Envelope | undefined;
         if (!env || env.fromId === this.localPlayerId) return;
+        if (env.excludeId === this.localPlayerId) return;
         if (env.toId !== '*' && env.toId !== this.localPlayerId) return;
         if (this.isHost) {
           this.handleHostPacket(env.packet, env.fromId, 'local');
@@ -874,10 +1231,10 @@ export class MultiplayerManager {
     }
   }
 
-  private postLocal(toId: string, packet: WirePacket): void {
+  private postLocal(toId: string, packet: WirePacket, excludeId?: string): void {
     for (const bc of this.bcChannels) {
       try {
-        bc.postMessage({ fromId: this.localPlayerId, toId, packet } satisfies LocalEnvelope);
+        bc.postMessage({ fromId: this.localPlayerId, toId, excludeId, packet } satisfies Envelope);
       } catch {}
     }
   }
@@ -886,7 +1243,7 @@ export class MultiplayerManager {
     let boundPlayerId: string | null = null;
     conn.on('data', (raw) => {
       const pkt = raw as WirePacket;
-      if (pkt.type === 'JOIN_REQ') {
+      if (pkt.type === 'JOIN_REQ' || pkt.type === 'LINK_CONFIRM') {
         boundPlayerId = pkt.playerId;
       }
       this.handleHostPacket(pkt, boundPlayerId ?? conn.peer, 'webrtc', conn);
@@ -905,24 +1262,74 @@ export class MultiplayerManager {
   private handleHostPacket(
     pkt: WirePacket,
     fromId: string,
-    transport: 'webrtc' | 'local',
-    conn?: DataConnection
+    transport: TransportKind,
+    conn?: DataConnection,
+    relayBrokerUrl?: string
   ): void {
     if (!this.isHost || !this.lobbyState) return;
 
-    if (pkt.type === 'JOIN_REQ') {
-      // If the same player retries JOIN_REQ (e.g. missed WELCOME or double-click), refresh their connection & re-send WELCOME!
+    if (pkt.type === 'LINK_CONFIRM') {
+      // Client explicitly confirms its winning transport (eliminates any WebRTC vs Relay race!)
       if (this.lobbyState.players.some((p) => p.id === pkt.playerId)) {
         this.clientTransport.set(pkt.playerId, transport);
         if (transport === 'webrtc' && conn) {
           this.clientConns.set(pkt.playerId, conn);
+          this.clientRelayBroker.delete(pkt.playerId);
+        } else if (transport === 'relay' && relayBrokerUrl) {
+          this.clientRelayBroker.set(pkt.playerId, relayBrokerUrl);
+          this.relayLastSeen.set(pkt.playerId, Date.now());
+        } else if (transport === 'local') {
+          this.clientRelayBroker.delete(pkt.playerId);
+        }
+      }
+      return;
+    }
+
+    if (pkt.type === 'JOIN_REQ') {
+      // If the same player retries JOIN_REQ (e.g. racing WebRTC + Relay, or missed WELCOME),
+      // avoid downgrading an already-open higher-priority link, and re-send WELCOME on this transport!
+      if (this.lobbyState.players.some((p) => p.id === pkt.playerId)) {
+        const current = this.clientTransport.get(pkt.playerId);
+        const existingWebRtcOpen =
+          current === 'webrtc' &&
+          Boolean(
+            this.clientConns.get(pkt.playerId)?.open ||
+              this.clientConns.get(pkt.playerId)?.dataChannel?.readyState === 'open'
+          );
+        const shouldAdopt =
+          !current ||
+          transport === current ||
+          transport === 'local' ||
+          (transport === 'webrtc' && current === 'relay') ||
+          (transport === 'relay' && current === 'webrtc' && !existingWebRtcOpen);
+
+        if (shouldAdopt) {
+          this.clientTransport.set(pkt.playerId, transport);
+          if (transport === 'webrtc' && conn) {
+            this.clientConns.set(pkt.playerId, conn);
+          } else if (transport === 'relay' && relayBrokerUrl) {
+            this.clientRelayBroker.set(pkt.playerId, relayBrokerUrl);
+            this.relayLastSeen.set(pkt.playerId, Date.now());
+          }
         }
         const snapshot = this.cloneLobbyState();
-        this.sendDirectFromHost(pkt.playerId, { type: 'WELCOME', state: snapshot, assignedId: pkt.playerId }, transport, conn);
+        this.sendDirectFromHost(
+          pkt.playerId,
+          { type: 'WELCOME', state: snapshot, assignedId: pkt.playerId },
+          transport,
+          conn,
+          relayBrokerUrl
+        );
         return;
       }
       if (this.lobbyState.inMatch) {
-        this.sendDirectFromHost(pkt.playerId, { type: 'JOIN_REJECT', reason: 'Match is already in progress.' }, transport, conn);
+        this.sendDirectFromHost(
+          pkt.playerId,
+          { type: 'JOIN_REJECT', reason: 'Match is already in progress.' },
+          transport,
+          conn,
+          relayBrokerUrl
+        );
         return;
       }
       const blueCount = this.lobbyState.players.filter((p) => p.team === 'blue').length;
@@ -932,7 +1339,8 @@ export class MultiplayerManager {
           pkt.playerId,
           { type: 'JOIN_REJECT', reason: `Lobby full (max ${MAX_PLAYERS_PER_TEAM} per team).` },
           transport,
-          conn
+          conn,
+          relayBrokerUrl
         );
         return;
       }
@@ -945,6 +1353,9 @@ export class MultiplayerManager {
       this.clientTransport.set(pkt.playerId, transport);
       if (transport === 'webrtc' && conn) {
         this.clientConns.set(pkt.playerId, conn);
+      } else if (transport === 'relay' && relayBrokerUrl) {
+        this.clientRelayBroker.set(pkt.playerId, relayBrokerUrl);
+        this.relayLastSeen.set(pkt.playerId, Date.now());
       }
 
       this.lobbyState.players.push({
@@ -960,7 +1371,13 @@ export class MultiplayerManager {
       this.reindexTeamSlots();
 
       const snapshot = this.cloneLobbyState();
-      this.sendDirectFromHost(pkt.playerId, { type: 'WELCOME', state: snapshot, assignedId: pkt.playerId }, transport, conn);
+      this.sendDirectFromHost(
+        pkt.playerId,
+        { type: 'WELCOME', state: snapshot, assignedId: pkt.playerId },
+        transport,
+        conn,
+        relayBrokerUrl
+      );
       this.broadcastFromHost({ type: 'LOBBY_STATE', state: snapshot }, pkt.playerId);
       this.cb.onLobbyState(snapshot);
       return;
@@ -1043,6 +1460,8 @@ export class MultiplayerManager {
     this.lobbyState.players.splice(idx, 1);
     this.clientConns.delete(playerId);
     this.clientTransport.delete(playerId);
+    this.clientRelayBroker.delete(playerId);
+    this.relayLastSeen.delete(playerId);
     this.reindexTeamSlots();
 
     const state = this.cloneLobbyState();
@@ -1061,7 +1480,7 @@ export class MultiplayerManager {
     }
   }
 
-  private handleClientPacket(pkt: WirePacket, transport: 'webrtc' | 'local'): void {
+  private handleClientPacket(pkt: WirePacket, transport: TransportKind): void {
     if (this.isHost) return;
 
     if (pkt.type === 'WELCOME') {
@@ -1070,14 +1489,45 @@ export class MultiplayerManager {
       this.activeClientLink = transport;
       this.connected = true;
       this.lobbyState = pkt.state;
-      // Close redundant WebRTC connection if local tab transport already connected
-      if (transport === 'local' && this.hostConn) {
-        try {
-          this.hostConn.close();
-        } catch {}
-        this.hostConn = null;
+
+      // Clean up the losing transports so we never hold unused sockets/peers during a match
+      if (transport !== 'webrtc') {
+        if (this.hostConn) {
+          try {
+            this.hostConn.close();
+          } catch {}
+          this.hostConn = null;
+        }
+        if (this.peer) {
+          try {
+            this.peer.destroy();
+          } catch {}
+          this.peer = null;
+        }
       }
-      this.cb.onStatus(transport === 'webrtc' ? 'CONNECTED ONLINE' : 'CONNECTED', true);
+      if (transport !== 'relay' && this.clientRelayLink) {
+        this.clientRelayLink.close();
+        this.clientRelayLink = null;
+      }
+      if (transport !== 'local' && this.bcChannels.length > 0) {
+        for (const bc of this.bcChannels) {
+          try {
+            bc.close();
+          } catch {}
+        }
+        this.bcChannels = [];
+      }
+
+      // Confirm exact winning transport back to Host so Host & Client agree 100%
+      this.sendToHost({ type: 'LINK_CONFIRM', playerId: this.localPlayerId });
+
+      const label =
+        transport === 'webrtc'
+          ? 'CONNECTED ONLINE'
+          : transport === 'relay'
+            ? 'CONNECTED ONLINE (RELAY)'
+            : 'CONNECTED';
+      this.cb.onStatus(label, true);
       this.cb.onLobbyState(this.cloneLobbyState());
       this.startKeepalive();
       return;
@@ -1090,7 +1540,7 @@ export class MultiplayerManager {
       return;
     }
 
-    // Ignore packets arriving on the inactive duplicate transport
+    // Ignore packets arriving on an inactive duplicate transport
     if (this.activeClientLink && transport !== this.activeClientLink) return;
 
     if (pkt.type === 'HOST_CLOSED') {
@@ -1142,15 +1592,15 @@ export class MultiplayerManager {
   private sendDirectFromHost(
     targetId: string,
     pkt: WirePacket,
-    transport: 'webrtc' | 'local',
-    conn?: DataConnection
+    transport: TransportKind,
+    conn?: DataConnection,
+    relayBrokerUrl?: string
   ): void {
     if (transport === 'webrtc') {
       const c = conn ?? this.clientConns.get(targetId);
       if (!c) return;
       const ready = c.open || c.dataChannel?.readyState === 'open';
       if (ready) {
-        // Drop non-critical pose snapshots if this peer's WebRTC send buffer is backed up (prevents lag buildup!)
         if (pkt.type === 'WORLD_SNAPSHOT' && (c.dataChannel?.bufferedAmount ?? 0) > 32768) {
           return;
         }
@@ -1158,13 +1608,24 @@ export class MultiplayerManager {
           c.send(pkt);
         } catch {}
       } else if (pkt.type !== 'WORLD_SNAPSHOT') {
-        // Never silently drop WELCOME / JOIN_REJECT / LOBBY_STATE / MATCH_START if conn.open lags by a tick!
         c.once('open', () => {
           try {
             c.send(pkt);
           } catch {}
         });
       }
+    } else if (transport === 'relay') {
+      if (!this.lobbyState) return;
+      const broker = relayBrokerUrl ?? this.clientRelayBroker.get(targetId);
+      if (!broker) return;
+      const link = this.hostRelayLinks.get(broker);
+      if (!link?.ready) return;
+      if (pkt.type === 'WORLD_SNAPSHOT' && link.bufferedAmount > 24576) return;
+      link.publish(relayTopicH2C(this.lobbyState.code), {
+        fromId: this.localPlayerId,
+        toId: targetId,
+        packet: pkt,
+      } satisfies Envelope);
     } else {
       this.postLocal(targetId, pkt);
     }
@@ -1172,11 +1633,39 @@ export class MultiplayerManager {
 
   private broadcastFromHost(pkt: WirePacket, excludeId?: string): void {
     if (!this.lobbyState) return;
+    let hasLocalRecipient = false;
+    const relayBrokersNeeded = new Set<string>();
+
     for (const p of this.lobbyState.players) {
       if (p.id === this.localPlayerId || p.id === excludeId) continue;
       const transport = this.clientTransport.get(p.id);
       if (!transport) continue;
-      this.sendDirectFromHost(p.id, pkt, transport);
+      if (transport === 'webrtc') {
+        this.sendDirectFromHost(p.id, pkt, 'webrtc');
+      } else if (transport === 'local') {
+        hasLocalRecipient = true;
+      } else if (transport === 'relay') {
+        const broker = this.clientRelayBroker.get(p.id);
+        if (broker) relayBrokersNeeded.add(broker);
+      }
+    }
+
+    if (hasLocalRecipient) {
+      this.postLocal('*', pkt, excludeId);
+    }
+
+    // Batched 1-publish-per-broker fan-out for all relay clients (cuts upload up to 7x!)
+    const h2cTopic = relayTopicH2C(this.lobbyState.code);
+    for (const broker of relayBrokersNeeded) {
+      const link = this.hostRelayLinks.get(broker);
+      if (!link?.ready) continue;
+      if (pkt.type === 'WORLD_SNAPSHOT' && link.bufferedAmount > 24576) continue;
+      link.publish(h2cTopic, {
+        fromId: this.localPlayerId,
+        toId: '*',
+        excludeId,
+        packet: pkt,
+      } satisfies Envelope);
     }
   }
 
@@ -1188,6 +1677,15 @@ export class MultiplayerManager {
       try {
         this.hostConn.send(pkt);
       } catch {}
+    } else if (this.activeClientLink === 'relay' && this.clientRelayLink?.ready && this.clientRelayRoomCode) {
+      if (pkt.type === 'CLIENT_STATE' && this.clientRelayLink.bufferedAmount > 24576) {
+        return;
+      }
+      this.clientRelayLink.publish(relayTopicC2H(this.clientRelayRoomCode), {
+        fromId: this.localPlayerId,
+        toId: '*',
+        packet: pkt,
+      } satisfies Envelope);
     } else if (this.activeClientLink === 'local') {
       this.postLocal('*', pkt);
     }

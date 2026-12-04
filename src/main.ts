@@ -1220,6 +1220,8 @@ class SkyfallGame {
       if (started && !this.mp.connected) {
         this.setTdmJoinButtonBusy(true);
       } else if (!started && !clean) {
+        const shell = this.tdmOverlay.querySelector('.tdm-shell');
+        if (shell) shell.scrollTop = 0;
         nameInput.focus();
       } else if (!started) {
         codeInput.focus();
