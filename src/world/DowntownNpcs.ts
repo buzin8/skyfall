@@ -386,14 +386,17 @@ export class DowntownNpcSystem {
     return this.npcShadowMat;
   }
 
-  private addFootShadow(root: THREE.Group): void {
+  private addFootShadow(root: THREE.Group): THREE.Mesh {
     if (!this.npcShadowGeo) {
       this.npcShadowGeo = new THREE.PlaneGeometry(0.84, 0.84);
     }
     const disc = new THREE.Mesh(this.npcShadowGeo, this.getNpcShadowMat());
     disc.rotation.x = -Math.PI / 2;
     disc.position.y = 0.014;
+    // Keep shadow hidden until the NPC's 3D GLB model finishes attaching (never show floating empty shadow discs!)
+    disc.visible = false;
     root.add(disc);
+    return disc;
   }
 
   constructor(
@@ -444,7 +447,7 @@ export class DowntownNpcSystem {
       const root = new THREE.Group();
       root.position.copy(pos);
       root.rotation.y = startYaw;
-      this.addFootShadow(root);
+      const footShadow = this.addFootShadow(root);
       if (i >= 16) {
         root.userData.lowEndOptional = true;
       }
@@ -476,14 +479,20 @@ export class DowntownNpcSystem {
       };
       this.actors.push(actor);
 
-      void loadDowntownGlb(`npcs/${glbId}.glb`, 0).then((tpl) => {
+      // Load primary Boulevard walker types at priority 1 (right alongside Boulevard cars!)
+      const loadPriority = i < DOWNTOWN_WALKER_NPCS.length ? 1 : 2;
+      void loadDowntownGlb(`npcs/${glbId}.glb`, 0, loadPriority).then((tpl) => {
         if (!tpl || this.disposed) return;
-        scheduleGlbAttach(() => {
-          if (this.disposed) return;
-          const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, false, this.isLowEnd);
-          actor.root.add(rig.modelGroup);
-          actor.rig = rig;
-        });
+        scheduleGlbAttach(
+          () => {
+            if (this.disposed) return;
+            const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, false, this.isLowEnd);
+            actor.root.add(rig.modelGroup);
+            actor.rig = rig;
+            footShadow.visible = true;
+          },
+          () => !this.disposed
+        );
       });
     }
   }
@@ -501,7 +510,7 @@ export class DowntownNpcSystem {
       const root = new THREE.Group();
       root.position.copy(pos);
       root.rotation.y = sp.yaw;
-      this.addFootShadow(root);
+      const footShadow = this.addFootShadow(root);
       if (i >= 12) {
         root.userData.lowEndOptional = true;
       }
@@ -533,14 +542,19 @@ export class DowntownNpcSystem {
       };
       this.actors.push(actor);
 
-      void loadDowntownGlb(`npcs/${glbId}.glb`, 0).then((tpl) => {
+      const loadPriority = i < crowdList.length ? 1 : 2;
+      void loadDowntownGlb(`npcs/${glbId}.glb`, 0, loadPriority).then((tpl) => {
         if (!tpl || this.disposed) return;
-        scheduleGlbAttach(() => {
-          if (this.disposed) return;
-          const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, true, this.isLowEnd);
-          actor.root.add(rig.modelGroup);
-          actor.rig = rig;
-        });
+        scheduleGlbAttach(
+          () => {
+            if (this.disposed) return;
+            const rig = buildDownloadedGlbCivilian(tpl, actor.heightMeters, true, this.isLowEnd);
+            actor.root.add(rig.modelGroup);
+            actor.rig = rig;
+            footShadow.visible = true;
+          },
+          () => !this.disposed
+        );
       });
     }
   }
@@ -549,8 +563,8 @@ export class DowntownNpcSystem {
     const stepDt = Math.min(dt, 0.05);
     if (stepDt <= 0) return;
     this.frameTick = (this.frameTick + 1) & 0x7fffffff;
-    const maxDrawDistSq = this.isLowEnd ? 56 * 56 : 96 * 96;
-    const lodHalfRateDistSq = this.isLowEnd ? 26 * 26 : 52 * 52;
+    const maxDrawDistSq = this.isLowEnd ? 84 * 84 : 108 * 108;
+    const lodHalfRateDistSq = this.isLowEnd ? 30 * 30 : 54 * 54;
 
     for (let i = 0; i < this.actors.length; i++) {
       const a = this.actors[i];

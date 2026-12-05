@@ -326,11 +326,11 @@ export class DowntownLevelBuilder {
     this.group.add(this.highTierGlbRoot);
 
     // 8. Spawn abundant Roaming Walking NPCs + Standing-Pose Crowd NPCs across all of Cyberpunk City!
-    // Full mode: 42 active roamers + 26 standing crowd (68 total lively NPCs); Low-End: 8 walkers + 6 crowd (all 14 unique NPC types, zero duplicate GPU overhead!)
+    // Full mode: 42 active roamers + 26 standing crowd (68 total lively NPCs); Low-End: 14 walkers + 8 crowd (all 14 unique NPC types, smooth shared Lambert + LOD!)
     const npcNodes = this.buildPedestrianGraph();
     const allCrowdSpots = this.buildCrowdSpots();
-    const walkerCount = this.isLowEnd ? 8 : 42;
-    const crowdSpots = this.isLowEnd ? allCrowdSpots.slice(0, 6) : allCrowdSpots;
+    const walkerCount = this.isLowEnd ? 14 : 42;
+    const crowdSpots = this.isLowEnd ? allCrowdSpots.slice(0, 8) : allCrowdSpots;
     const npcSystem = new DowntownNpcSystem(npcNodes, walkerCount, this.colliders, crowdSpots, this.isLowEnd);
     this.group.add(npcSystem.group);
 
@@ -605,69 +605,71 @@ export class DowntownLevelBuilder {
     });
     this.minimapRects.push({ x, z, w: halfX * 2, d: halfZ * 2, kind: 'crate' });
 
-    // On LOW END DEVICE, skip downloading & rendering optional plaza cars completely (saves VRAM & Draco CPU!)
-    if (this.isLowEnd && opts?.highTierOnly) return;
-
-    const targetRoot = opts?.highTierOnly ? this.highTierGlbRoot : this.glbRoot;
-    void loadDowntownGlb(`cars/${carId}.glb`, 0).then((tpl) => {
+    // Render ALL 12 cover supercars on EVERY graphics tier (zero invisible phantom car walls on Low-End!).
+    // Low-End cars use cached MeshLambertMaterial + O(1) grounding + frustum culling so cost is minimal.
+    const carPriority = opts?.highTierOnly ? 2 : 1;
+    void loadDowntownGlb(`cars/${carId}.glb`, 0, carPriority).then((tpl) => {
       if (!tpl || this.disposed) return;
-      scheduleGlbAttach(() => {
-        if (this.disposed) return;
-        const car = fitGlbInstance(tpl, { uniformLength: lengthMeters, rotY });
-        car.userData.carId = carId;
-        // Seat tires millimeter-flush on road asphalt (zero hover gap even on low-end simplified roads!)
-        car.position.set(x, -0.012, z);
-        styleGlbCarForCyberpunkDowntown(car, this.isLowEnd);
+      scheduleGlbAttach(
+        () => {
+          if (this.disposed) return;
+          const car = fitGlbInstance(tpl, { uniformLength: lengthMeters, rotY });
+          car.userData.carId = carId;
+          // Seat tires millimeter-flush on road asphalt (zero hover gap even on low-end simplified roads!)
+          car.position.set(x, -0.012, z);
+          styleGlbCarForCyberpunkDowntown(car, this.isLowEnd);
 
-        // Grounded dark AO tire-contact shadow (keeps every car visibly planted even with shadowMap OFF in Low-End mode!)
-        const contactShadow = new THREE.Mesh(
-          new THREE.PlaneGeometry(2.55, lengthMeters * 1.12),
-          this.getCarContactShadowMat()
-        );
-        contactShadow.rotation.x = -Math.PI / 2;
-        contactShadow.position.y = 0.022;
-        car.add(contactShadow);
-
-        // Subtle outer neon underglow rim around the dark tire shadow (never blows out the shadow underneath the car!)
-        const underCol = opts?.isPatrol ? 0x1e88ff : carId.includes('lambo') ? 0xff2ec4 : 0x2ce8ff;
-        const underGlow = new THREE.Mesh(
-          new THREE.PlaneGeometry(2.45, lengthMeters * 1.02),
-          new THREE.MeshBasicMaterial({
-            color: underCol,
-            transparent: true,
-            opacity: this.isLowEnd ? 0.08 : 0.14,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-          })
-        );
-        underGlow.rotation.x = -Math.PI / 2;
-        underGlow.position.y = 0.016;
-        car.add(underGlow);
-
-        // Live flashing Red/Blue Police Lightbar beacon mounted flush inside Dodge SRT Viper Patrol's real roof lightbar!
-        if (opts?.isPatrol) {
-          const barLeftMat = new THREE.MeshBasicMaterial({ color: 0xff2238, toneMapped: false });
-          const barRightMat = new THREE.MeshBasicMaterial({ color: 0x1e8cff, toneMapped: false });
-          const bL = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barLeftMat);
-          bL.position.set(-0.27, 1.305, -0.46);
-          const bR = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barRightMat);
-          bR.position.set(0.27, 1.305, -0.46);
-          car.add(bL, bR);
-          this.emergencyLights.push(
-            { mat: barLeftMat, phase: x * 0.15, colorA: 0xff2238, colorB: 0x1e8cff },
-            { mat: barRightMat, phase: x * 0.15 + Math.PI, colorA: 0xff2238, colorB: 0x1e8cff }
+          // Grounded dark AO tire-contact shadow (keeps every car visibly planted even with shadowMap OFF in Low-End mode!)
+          const contactShadow = new THREE.Mesh(
+            new THREE.PlaneGeometry(2.55, lengthMeters * 1.12),
+            this.getCarContactShadowMat()
           );
-        }
+          contactShadow.rotation.x = -Math.PI / 2;
+          contactShadow.position.y = 0.022;
+          car.add(contactShadow);
 
-        // NOTE: Cars are already covered by buildColliderRaycastProxy() — never raycast 30k-125k car tris per frame!
-        targetRoot.add(car);
-      });
+          // Subtle outer neon underglow rim around the dark tire shadow (never blows out the shadow underneath the car!)
+          const underCol = opts?.isPatrol ? 0x1e88ff : carId.includes('lambo') ? 0xff2ec4 : 0x2ce8ff;
+          const underGlow = new THREE.Mesh(
+            new THREE.PlaneGeometry(2.45, lengthMeters * 1.02),
+            new THREE.MeshBasicMaterial({
+              color: underCol,
+              transparent: true,
+              opacity: this.isLowEnd ? 0.08 : 0.14,
+              depthWrite: false,
+              blending: THREE.AdditiveBlending,
+            })
+          );
+          underGlow.rotation.x = -Math.PI / 2;
+          underGlow.position.y = 0.016;
+          car.add(underGlow);
+
+          // Live flashing Red/Blue Police Lightbar beacon mounted flush inside Dodge SRT Viper Patrol's real roof lightbar!
+          if (opts?.isPatrol) {
+            const barLeftMat = new THREE.MeshBasicMaterial({ color: 0xff2238, toneMapped: false });
+            const barRightMat = new THREE.MeshBasicMaterial({ color: 0x1e8cff, toneMapped: false });
+            const bL = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barLeftMat);
+            bL.position.set(-0.27, 1.305, -0.46);
+            const bR = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.085, 0.24), barRightMat);
+            bR.position.set(0.27, 1.305, -0.46);
+            car.add(bL, bR);
+            this.emergencyLights.push(
+              { mat: barLeftMat, phase: x * 0.15, colorA: 0xff2238, colorB: 0x1e8cff },
+              { mat: barRightMat, phase: x * 0.15 + Math.PI, colorA: 0xff2238, colorB: 0x1e8cff }
+            );
+          }
+
+          // NOTE: Cars are already covered by buildColliderRaycastProxy() — never raycast 30k-125k car tris per frame!
+          this.glbRoot.add(car);
+        },
+        () => !this.disposed
+      );
     });
   }
 
   private buildDownloadedSupercars(): void {
     // 12 Real Downloaded Supercars & Dodge Viper Patrol parked on verified ZERO-COLLISION streets & plazas!
-    // Central Neon Cyberpunk Boulevard (Z = -4.4..-4.0, 100% clear of all building colliders!)
+    // Central Neon Boulevard (Z = -4.4..-4.0, 100% clear of all building colliders!)
     this.addDownloadedCar('lambo_aventador', -34.0, -4.4, Math.PI / 2, 4.82);
     this.addDownloadedCar('viper_patrol', -16.0, -4.2, Math.PI / 2, 4.60, { isPatrol: true });
     this.addDownloadedCar('lambo_revuelto', 4.5, -4.4, -Math.PI / 2, 4.90);
@@ -676,12 +678,12 @@ export class DowntownLevelBuilder {
 
     // East Skyline Avenue connecting North Plaza <-> Central Boulevard <-> South Plaza
     this.addDownloadedCar('vw_golf_gti', 48.0, -20.0, 0.08, 4.35);
-    this.addDownloadedCar('honda_integra', 47.0, 22.0, Math.PI - 0.12, 4.50);
+    this.addDownloadedCar('honda_integra', 42.8, 22.0, Math.PI - 0.12, 4.50);
 
     // North Cyberpunk Plaza
     this.addDownloadedCar('challenger_hellcat', -35.2, -34.0, 0.42, 4.95);
     this.addDownloadedCar('ford_mustang', -18.0, -38.0, -0.22, 4.85, { highTierOnly: true });
-    this.addDownloadedCar('camaro_zl1', 16.0, -34.0, 0.18, 4.82, { highTierOnly: true });
+    this.addDownloadedCar('camaro_zl1', 16.0, -38.5, 0.18, 4.82, { highTierOnly: true });
 
     // South Cyberpunk Plaza
     this.addDownloadedCar('lambo_revuelto', -22.0, 41.0, Math.PI / 2 + 0.12, 4.90, { highTierOnly: true });
@@ -758,10 +760,10 @@ export class DowntownLevelBuilder {
       // North Cyberpunk Plaza
       { x: -31.2, z: -34.0, yaw: -Math.PI / 2 }, // Next to Dodge Challenger Hellcat
       { x: -14.2, z: -38.0, yaw: -Math.PI / 2 }, // Next to Ford Mustang
-      { x: 20.0, z: -34.0, yaw: -Math.PI / 2 },  // Next to Camaro ZL1
+      { x: 20.0, z: -38.5, yaw: -Math.PI / 2 },  // Next to Camaro ZL1
       { x: 2.0, z: -42.0, yaw: 0.1 },            // North Plaza central overlook
       // South Cyberpunk Plaza
-      { x: -22.0, z: 37.8, yaw: 0 },             // South Plaza Lambo Revuelto
+      { x: -22.0, z: 43.2, yaw: Math.PI },       // South Plaza Lambo Revuelto
       { x: -12.0, z: 42.0, yaw: -0.4 },          // South-Mid Plaza hangout
       { x: 20.0, z: 37.8, yaw: 0 },              // South Plaza Viper Patrol
       { x: 10.0, z: 42.0, yaw: 0.4 },            // South-East Plaza hangout

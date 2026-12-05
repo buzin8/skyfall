@@ -56,30 +56,31 @@ const gltfLoader = createDracoGltfLoader();
 const templateCache = new Map<string, LoadedGlbTemplate>();
 const inflightCache = new Map<string, Promise<LoadedGlbTemplate | null>>();
 
-// Concurrency-limited Draco GLB load queue with a brief yield between decodes so
-// joining TDM on low-end laptops stays 100% responsive with zero main-thread freezes!
-let maxConcurrentGlbs = 2;
-let decodeYieldMs = 12;
+// Concurrency-limited GLB load queue: DRACOLoader already decompresses in background Web Workers,
+// so running 4 parallel HTTP/worker streams on Low-End (6 on Full) lets the city, supercars &
+// ALL 14 NPCs load in ~2-3s instead of serializing 23 HTTP downloads 1-by-1!
+let maxConcurrentGlbs = 6;
 let activeGlbLoads = 0;
-const glbLoadQueue: Array<() => void> = [];
+const glbLoadQueue: Array<{ priority: number; start: () => void }> = [];
 
 export function configureGlbLoaderForTier(isLowEnd: boolean): void {
-  maxConcurrentGlbs = isLowEnd ? 1 : 2;
-  decodeYieldMs = isLowEnd ? 28 : 8;
+  maxConcurrentGlbs = isLowEnd ? 4 : 6;
 }
 
-// Frame-budgeted attach queue: mounts at most 1 cloned car/NPC per animation frame so
-// multiple callbacks resolving from a shared GLB NEVER stall a single frame!
-const pendingAttachQueue: Array<() => void> = [];
+// Frame-budgeted attach queue: mounts at most 1 live cloned car/NPC per animation frame so
+// GPU uploads never hitch, while instantly skipping disposed entries from prior map loads!
+const pendingAttachQueue: Array<{ isAlive?: () => boolean; fn: () => void }> = [];
 let attachRafScheduled = false;
 
 function pumpAttachQueue(): void {
   attachRafScheduled = false;
-  const task = pendingAttachQueue.shift();
-  if (task) {
+  while (pendingAttachQueue.length > 0) {
+    const item = pendingAttachQueue.shift()!;
+    if (item.isAlive && !item.isAlive()) continue;
     try {
-      task();
+      item.fn();
     } catch {}
+    break;
   }
   if (pendingAttachQueue.length > 0 && !attachRafScheduled) {
     attachRafScheduled = true;
@@ -87,37 +88,39 @@ function pumpAttachQueue(): void {
   }
 }
 
-export function scheduleGlbAttach(fn: () => void): void {
-  pendingAttachQueue.push(fn);
+export function scheduleGlbAttach(fn: () => void, isAlive?: () => boolean): void {
+  pendingAttachQueue.push({ fn, isAlive });
   if (!attachRafScheduled) {
     attachRafScheduled = true;
     requestAnimationFrame(pumpAttachQueue);
   }
 }
 
-function runQueuedGlbLoad<T>(priority: boolean, fn: () => Promise<T>): Promise<T> {
+function runQueuedGlbLoad<T>(priority: number, fn: () => Promise<T>): Promise<T> {
   return new Promise<T>((resolve) => {
     const start = () => {
       activeGlbLoads++;
       fn().then((res) => {
         activeGlbLoads--;
-        const next = glbLoadQueue.shift();
-        if (next) {
-          if (decodeYieldMs > 0) {
-            window.setTimeout(next, decodeYieldMs);
-          } else {
-            next();
-          }
+        if (glbLoadQueue.length > 0) {
+          const next = glbLoadQueue.shift()!;
+          next.start();
         }
         resolve(res);
       });
     };
     if (activeGlbLoads < maxConcurrentGlbs) {
       start();
-    } else if (priority) {
-      glbLoadQueue.unshift(start);
     } else {
-      glbLoadQueue.push(start);
+      // Insert ordered by numeric priority (0 = city, 1 = boulevard cars & NPCs, 2 = secondary)
+      let insertIdx = glbLoadQueue.length;
+      for (let i = 0; i < glbLoadQueue.length; i++) {
+        if (priority < glbLoadQueue[i].priority) {
+          insertIdx = i;
+          break;
+        }
+      }
+      glbLoadQueue.splice(insertIdx, 0, { priority, start });
     }
   });
 }
@@ -144,7 +147,11 @@ function computeExactVertexBox(root: THREE.Object3D): THREE.Box3 {
   return box.isEmpty() ? new THREE.Box3().setFromObject(root) : box;
 }
 
-export function loadDowntownGlb(relPath: string, creaseAngle = 0): Promise<LoadedGlbTemplate | null> {
+export function loadDowntownGlb(
+  relPath: string,
+  creaseAngle = 0,
+  priority?: number
+): Promise<LoadedGlbTemplate | null> {
   const existing = templateCache.get(relPath);
   if (existing) return Promise.resolve(existing);
 
@@ -153,8 +160,9 @@ export function loadDowntownGlb(relPath: string, creaseAngle = 0): Promise<Loade
 
   const baseUrl = `/models/downtown/${relPath}`;
   const isCityPriority = relPath.startsWith('city/');
+  const effPriority = priority ?? (isCityPriority ? 0 : 2);
   const promise = runQueuedGlbLoad(
-    isCityPriority,
+    effPriority,
     () =>
       new Promise<LoadedGlbTemplate | null>((resolve) => {
         const attempt = (retriesLeft: number) => {
